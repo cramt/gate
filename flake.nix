@@ -1,0 +1,22 @@
+{
+  description = "Gate, a compiled Pingora reverse proxy for NixOS";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/f13cc2263db2091fb4650f8029eb334455cbde33";
+  inputs.crane.url = "github:ipetkov/crane";
+  outputs = { self, nixpkgs, crane }:
+    let
+      each = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
+    in {
+      nixosModules.gate = { pkgs, ... }: { imports = [ ./nix/module.nix ]; _module.args.gateCrane = crane.mkLib pkgs; };
+      nixosModules.default = self.nixosModules.gate;
+      packages = each (system: let pkgs = nixpkgs.legacyPackages.${system}; in {
+        gate = pkgs.callPackage ./nix/package.nix { gateCrane = crane.mkLib pkgs; };
+        default = self.packages.${system}.gate;
+      });
+      checks = each (system: {
+        inherit (self.packages.${system}) gate;
+        login = import ./tests/login.nix { pkgs = nixpkgs.legacyPackages.${system}; module = self.nixosModules.gate; };
+        dns01 = import ./tests/dns01.nix { pkgs = nixpkgs.legacyPackages.${system}; module = self.nixosModules.gate; };
+        service = import ./tests/service.nix { pkgs = nixpkgs.legacyPackages.${system}; module = self.nixosModules.gate; };
+      });
+    };
+}

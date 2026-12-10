@@ -1,0 +1,291 @@
+use crate::{model::*, site::SITE};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use md5::{Digest, Md5};
+use pingora::{http::ResponseHeader, proxy::Session};
+use regex::{Captures, Regex};
+use std::{collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+pub struct Rules {
+    pub external: HashMap<Text, reqwest::Client>,
+    patterns: HashMap<Text, Regex>,
+    networks: HashMap<Text, ipnet::IpNet>,
+    secrets: HashMap<Text, Vec<u8>>,
+    pub cas: HashMap<Text, Arc<Box<[openssl::x509::X509]>>>,
+}
+impl Rules {
+    pub fn load() -> Result<Arc<Self>> {
+        let mut v = Self {
+            external: Default::default(),
+            patterns: Default::default(),
+            networks: Default::default(),
+            secrets: Default::default(),
+            cas: Default::default(),
+        };
+        for p in SITE.policies {
+            if !p.check.is_empty() {
+                let u = url::Url::parse(p.check)?;
+                ensure!(
+                    matches!(u.scheme(), "https" | "http") && u.host_str().is_some(),
+                    "invalid forward-auth URL"
+                );
+                let mut c = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .timeout(std::time::Duration::from_secs(5));
+                if !p.socket.is_empty() {
+                    c = c.unix_socket(p.socket);
+                }
+                v.external.insert(p.name, c.build()?);
+            }
+        }
+        for pool in SITE.pools {
+            if !pool.ca.is_empty() {
+                v.cas.insert(
+                    pool.name,
+                    Arc::new(
+                        openssl::x509::X509::stack_from_pem(&std::fs::read(pool.ca)?)?
+                            .into_boxed_slice(),
+                    ),
+                );
+            }
+        }
+        for h in SITE.hosts {
+            for r in h.routes {
+                if r.pattern {
+                    v.patterns.insert(r.path, Regex::new(r.path)?);
+                }
+                for n in r.networks {
+                    v.networks.insert(*n, n.parse()?);
+                }
+                for &(key, val) in r.req_headers.iter().chain(r.res_headers) {
+                    let k = http::HeaderName::from_bytes(key.as_bytes())?;
+                    http::HeaderValue::from_str(val)?;
+                    ensure!(
+                        !matches!(
+                            k.as_str(),
+                            "content-length"
+                                | "transfer-encoding"
+                                | "connection"
+                                | "upgrade"
+                                | "set-cookie"
+                                | "cookie"
+                        ) && !k.as_str().starts_with("x-gate-"),
+                        "reserved header {key}"
+                    );
+                }
+                if !r.signed.is_empty() && !v.secrets.contains_key(r.signed) {
+                    let dir = std::env::var_os("CREDENTIALS_DIRECTORY")
+                        .context("missing signing credential")?;
+                    let secret = std::fs::read_to_string(
+                        PathBuf::from(dir).join(format!("signed-{}", r.signed)),
+                    )?;
+                    ensure!(!secret.trim_end().is_empty(), "empty signing credential");
+                    v.secrets
+                        .insert(r.signed, secret.trim_end().as_bytes().to_vec());
+                }
+            }
+        }
+        Ok(Arc::new(v))
+    }
+    pub fn select<'p>(
+        &self,
+        h: &'static Host,
+        path: &'p str,
+    ) -> Option<(&'static Route, Option<Captures<'p>>)> {
+        let eligible = |r: &&Route| !r.exclude.iter().any(|s| path.starts_with(s));
+        if let Some(r) = h
+            .routes
+            .iter()
+            .filter(eligible)
+            .find(|r| !r.pattern && r.exact && r.path == path)
+        {
+            return Some((r, None));
+        }
+        for r in h.routes.iter().filter(eligible).filter(|r| r.pattern) {
+            if let Some(c) = self.patterns[r.path].captures(path) {
+                return Some((r, Some(c)));
+            }
+        }
+        h.routes
+            .iter()
+            .filter(eligible)
+            .filter(|r| {
+                !r.pattern
+                    && !r.exact
+                    && (path == r.path
+                        || r.path == "/"
+                        || path
+                            .strip_prefix(r.path)
+                            .is_some_and(|s| r.path.ends_with('/') || s.starts_with('/')))
+            })
+            .max_by_key(|r| r.path.len())
+            .map(|r| (r, None))
+    }
+    pub fn allowed(&self, r: &Route, ip: Option<IpAddr>) -> bool {
+        r.networks.is_empty()
+            || ip.is_some_and(|a| r.networks.iter().any(|n| self.networks[n].contains(&a)))
+    }
+    pub fn signed(&self, r: &Route, path: &str, query: &str) -> u16 {
+        if r.signed.is_empty() {
+            return 200;
+        }
+        let Some(exp) = crate::proxy::param(query, "expires") else {
+            return 403;
+        };
+        let Ok(until) = exp.parse::<u64>() else {
+            return 403;
+        };
+        let Some(sig) =
+            crate::proxy::param(query, "md5").and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+        else {
+            return 403;
+        };
+        let mut digest = Md5::new();
+        digest.update(exp.as_bytes());
+        digest.update(percent_encoding::percent_decode_str(path).collect::<Vec<_>>());
+        digest.update(&self.secrets[r.signed]);
+        if !bool::from(digest.finalize().as_slice().ct_eq(&sig)) {
+            return 403;
+        }
+        if until
+            < std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        {
+            410
+        } else {
+            200
+        }
+    }
+}
+pub fn expand(template: &str, caps: &Option<Captures<'_>>, path: &str) -> String {
+    let mut result = String::new();
+    if let Some(c) = caps {
+        c.expand(template, &mut result)
+    } else {
+        result = template.to_owned()
+    }
+    result.replace("{path}", path)
+}
+pub async fn file(s: &mut Session, r: &Route, relative: String) -> pingora::Result<bool> {
+    if !matches!(s.req_header().method.as_str(), "HEAD" | "GET") {
+        return crate::proxy::reply(s, 405, &[("allow", "GET, HEAD")], "").await;
+    }
+    let name = percent_encoding::percent_decode_str(relative.trim_start_matches('/')).decode_utf8();
+    let Ok(name) = name else {
+        return crate::proxy::reply(s, 400, &[], "").await;
+    };
+    let name = name.into_owned();
+    let root = r.root;
+    let mime = mime_guess::from_path(&name)
+        .first_or_octet_stream()
+        .to_string();
+    let open = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+        let dir = std::fs::File::open(root)?;
+        let fd = openat2(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+        )?;
+        let f = std::fs::File::from(fd);
+        let meta = f.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        Ok((f, meta))
+    })
+    .await;
+    let Ok(Ok((f, meta))) = open else {
+        return crate::proxy::reply(s, 404, &[], "").await;
+    };
+    let len = meta.len();
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let etag = format!("\"{modified:x}-{len:x}\"");
+    if s.req_header()
+        .headers
+        .get("if-none-match")
+        .is_some_and(|v| v == etag.as_str())
+    {
+        return crate::proxy::reply(s, 304, &[("etag", &etag)], "").await;
+    }
+    let range = s
+        .req_header()
+        .headers
+        .get("range")
+        .and_then(|v| v.to_str().ok());
+    let (start, count, status) = if let Some(raw) = range {
+        let pair = raw
+            .strip_prefix("bytes=")
+            .and_then(|s| s.split_once('-'))
+            .and_then(|(a, b)| {
+                if a.is_empty() {
+                    let n = b.parse::<u64>().ok()?.min(len);
+                    (n > 0).then_some((len - n, n))
+                } else {
+                    let st = a.parse::<u64>().ok()?;
+                    let end = if b.is_empty() {
+                        len.saturating_sub(1)
+                    } else {
+                        b.parse::<u64>().ok()?.min(len.saturating_sub(1))
+                    };
+                    (st < len && st <= end).then(|| (st, end - st + 1))
+                }
+            });
+        let Some((st, n)) = pair else {
+            return crate::proxy::reply(s, 416, &[("content-range", &format!("bytes */{len}"))], "")
+                .await;
+        };
+        (st, n, 206)
+    } else {
+        (0, len, 200)
+    };
+    let mut h = ResponseHeader::build(status, None)?;
+    h.insert_header("content-type", mime)?;
+    h.insert_header("content-length", count.to_string())?;
+    h.insert_header("etag", etag)?;
+    h.insert_header("accept-ranges", "bytes")?;
+    if status == 206 {
+        h.insert_header(
+            "content-range",
+            format!("bytes {start}-{}/{len}", start + count - 1),
+        )?;
+    }
+    for &(k, v) in r.res_headers {
+        h.insert_header(k, v)?;
+    }
+    let empty = count == 0 || s.req_header().method == "HEAD";
+    s.write_response_header(Box::new(h), empty).await?;
+    if !empty {
+        let mut file = tokio::fs::File::from_std(f);
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|_| pingora::Error::new(pingora::ErrorType::InternalError))?;
+        let mut remaining = count;
+        let mut buf = vec![0; 65536];
+        while remaining > 0 {
+            let limit = remaining.min(buf.len() as u64) as usize;
+            let n = file.read(&mut buf[..limit]).await.unwrap_or(0);
+            if n == 0 {
+                return Err(pingora::Error::new(pingora::ErrorType::ReadError));
+            }
+            remaining -= n as u64;
+            s.write_response_body(
+                Some(bytes::Bytes::copy_from_slice(&buf[..n])),
+                remaining == 0,
+            )
+            .await?;
+        }
+    }
+    Ok(true)
+}

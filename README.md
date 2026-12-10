@@ -1,0 +1,77 @@
+# gate
+
+Gate compiles NixOS reverse-proxy declarations into a host-specific Rust executable. Pingora handles HTTP/1.1 and HTTP/2. The optional QUIC listener forwards HTTP/3 streams through a private Unix socket into the same Pingora routing and authorization hooks.
+
+Import `gate.nixosModules.gate`. A minimal host module looks like this:
+
+```nix
+{
+  services.gate = {
+    enable = true;
+    listeners.web = { addresses = [ "127.0.0.1" ]; port = 8080; protocol = "http"; };
+    upstreams.app.endpoints = [{ address = "127.0.0.1"; port = 3000; }];
+    virtualHosts."app.example.net" = {
+      publicOrigin = "http://app.example.net:8080";
+      listeners = [ "web" ];
+      access = "public";
+      locations."/".proxyTo = "app";
+    };
+  };
+}
+```
+
+Build `nixosConfigurations.<hostname>.config.system.build.gate` in the consumer flake. Inspect the generated Rust via `system.build.gateSource`, or run the configured binary with `describe`. The standalone package has an empty site. The service loads its compiled policy at startup. Rebuilding a site reuses crane's separate dependency derivation.
+
+## TLS and DNS-01
+
+```nix
+{
+  security.acme = {
+    acceptTerms = true;
+    defaults.email = "ops@example.net";
+    certs."example.net" = {
+      extraDomainNames = ["*.example.net"];
+      dnsProvider = "cloudflare";
+      credentialFiles.CF_DNS_API_TOKEN_FILE = "/run/secrets/dns-token";
+      reloadServices = ["gate.service"];
+    };
+  };
+  services.gate.listeners.edge = {
+    addresses = ["0.0.0.0" "::"]; port = 443; protocol = "https";
+    http3 = true; openFirewall = true;
+  };
+  services.gate.virtualHosts."app.example.net" = {
+    publicOrigin = "https://app.example.net"; listeners = ["edge"];
+    tls.useACMEHost = "example.net"; access = "public";
+    locations."/".proxyTo = "app";
+  };
+}
+```
+
+Combine the TLS example with an enabled service and an upstream. The DNS credential belongs to the ACME worker. Gate loads matching certificate/key pairs and verifies names and trust before publication. A reload acknowledges completion over a private control socket. Periodic reconciliation covers a missed hook. File-backed certificates support Certbot deploy hooks. For a private CA supply `tls.trustBundleFile`. Use `gate status` for the list of loaded host certificates.
+
+## Browser access
+
+```nix
+{
+  services.gate.oidc.providers.company = {
+    issuer = "https://id.example.net/realms/company";
+    clientId = "app"; clientSecretFile = "/run/secrets/gate-oidc";
+    scopes = ["openid" "groups"]; groupsClaim = "groups";
+  };
+  services.gate.accessPolicies.staff = {
+    provider = "company"; requireAnyGroup = ["operators"]; passIdentity = true;
+  };
+  services.gate.virtualHosts."app.example.net".access = "staff";
+}
+```
+
+Register the exact callback `https://app.example.net/_gate/oidc/callback`. Native login uses authorization code with S256 PKCE, state, nonce, verified RS256 ID tokens and opaque host-only cookies. SQLite sessions survive process restarts. Gate forwards the verified issuer and subject as `X-Gate-Issuer` and `X-Gate-Subject` when enabled. Protect backend listeners from direct untrusted access. An API route can set `unauthenticated = "status401"`. Logout uses a confirmation form and same-origin POST.
+
+To retain an existing OAuth2 Proxy deployment, define a policy with `forwardAuth.checkUrl` pointing at its internal auth endpoint and `forwardAuth.loginPath` pointing at the local sign-in route. An optional `forwardAuth.unixSocket` selects a Unix transport. A 2xx check admits the request. A 401 starts login on eligible routes and a 403 denies access. `legacyIdentityHeaders` enables the user/email headers for applications that consume them. Grant socket access via `services.gate.supplementaryGroups`.
+
+## Routing and qualification
+
+Literal exact routes take precedence, followed by the ordered `virtualHosts.<host>.patterns` regex list and then the longest segment-prefix. Regex routes support capture expansion in rewrites, redirects and file paths. File serving uses Linux directory-relative opens and supports byte ranges. Input identity headers and Gate cookies are stripped before application forwarding.
+
+The module definitions are in [nix/module.nix](nix/module.nix). The test configurations are runnable fixtures for plain HTTP, TLS, QUIC, DNS issuance and OIDC. Run `nix flake check -L` on Linux with KVM. A production migration requires testing the actual application's routes, upstream permissions, authentication integration and cutover plan.
