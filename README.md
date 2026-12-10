@@ -74,7 +74,7 @@ To retain an existing OAuth2 Proxy deployment, define a policy with `forwardAuth
 
 Literal exact routes take precedence, followed by the ordered `virtualHosts.<host>.patterns` regex list and then the longest segment-prefix. Regex routes support capture expansion in rewrites, redirects and file paths. File serving uses Linux directory-relative opens and supports byte ranges. Input identity headers and Gate cookies are stripped before application forwarding.
 
-The module definitions are in [nix/module.nix](nix/module.nix). The test configurations are runnable fixtures for plain HTTP, TLS, QUIC, DNS issuance and OIDC. Run `nix flake check -L` on Linux with KVM. A production migration requires testing the actual application's routes, upstream permissions, authentication integration and cutover plan.
+The [design specification](DESIGN.md) covers compilation, routing, authentication and certificate rotation. The module definitions are in [nix/module.nix](nix/module.nix). The test configurations are runnable fixtures for plain HTTP, TLS, QUIC, DNS issuance and OIDC. Run `nix flake check -L` on Linux with KVM. A production migration requires testing the actual application's routes, upstream permissions, authentication integration and cutover plan.
 
 ### Operational settings
 

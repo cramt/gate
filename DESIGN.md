@@ -1,0 +1,35 @@
+# Gate design
+
+A NixOS configuration chooses the listeners, applications and access policies of one system-wide proxy. The NixOS module is the public interface. Administrators can distribute host declarations across their application modules using ordinary NixOS option merging.
+
+## Build and activation
+
+1. Import `gate.nixosModules.gate` and enable `services.gate`. Each virtual host declares its canonical public origin, listener names, default access policy and routes.
+2. Evaluation resolves route, pool, policy and certificate references, and checks listener conflicts. The renderer produces a Rust module of static, typed tables. The generated source is available as `config.system.build.gateSource`.
+3. Crane builds the locked Rust dependency graph separately, then compiles the site tables and proxy implementation. The resulting `config.system.build.gate` derivation includes paths to referenced Nix store assets. The executable's `describe` command prints a SHA-256 digest of its source configuration and a routing inventory.
+4. The generation's systemd unit runs that executable as the dedicated Gate user. It uses low-port capabilities only when the listener set needs them. Readiness covers bound ports. Certificate availability is tracked separately so DNS issuance can complete after boot.
+5. A site or policy change produces another binary. System-generation rollback restores the previous executable. The ACME directory and SQLite state follow their own lifetimes.
+
+## Request handling
+
+TCP accepts HTTP/1.1 and negotiates HTTP/2 over TLS. An optional UDP endpoint accepts HTTP/3. QUIC verifies request authority against SNI and passes the request with its observed client address over a private listener-specific Unix socket. Both transports use Pingora's routing and authorization hooks.
+
+Gate resolves the authority on the receiving listener, checks the canonical port, and normalizes the path before matching. Exact matches win, then regexes in declaration order, then the longest segment prefix. A route has one action. It can proxy to a named pool, serve a confined file, redirect, or send a local status. Routes inherit host access policy and can explicitly override it. Unknown hosts and unmatched paths are rejected. Headers from clients cannot supply a verified user identity or client IP.
+
+Backend connections use a per-pool reuse key, verification name and trust roots. Streaming bodies retain backpressure. HTTP/1.1 upgrades require an enabled WebSocket route. Native access logs identify the configured host, route and response status; bearer credentials, callback query strings and request bodies do not belong in those records.
+
+## Identity and keys
+
+Native OIDC uses the Rust OpenID Connect client directly inside Pingora. The registered HTTPS callback shares the application's canonical origin. A short-lived transaction binds the browser cookie, code verifier, nonce and return target. The callback consumes the transaction once, validates the ID token and stores a locally scoped identity. Application access can require group membership from the validated token. An opaque session cookie refers to a hashed database key. Sessions expire after 30 minutes idle and at the earlier of token expiry or eight hours. Membership changes at the provider take effect on a new login or session expiry. Gate supports one native provider per host.
+
+A deployment can instead retain an existing OAuth2 Proxy and its cookies through a forward-auth policy. The check endpoint is a trusted backend. An unsuccessful check cannot authorize an upstream request. Backend listeners accepting identity headers must be reachable only through the proxy or a separately trusted path.
+
+ACME account state, DNS provider credentials and renewal belong to nixpkgs. Gate reads the resulting chain and private key with the certificate's configured group. The renewal hook asks Gate to validate and publish the replacement. TCP and QUIC select from the same in-memory certificate set. A malformed replacement leaves the previous verified pair available through its validity period. The process also reconciles files every minute.
+
+OIDC client secrets and signed-link keys enter via systemd credentials. Certificate keys, credential contents, transient login codes and session database contents are outside the compiled site. Certificate and credential paths are part of it.
+
+## Compatibility and operating boundaries
+
+Gate has a typed routing model. Port application routes deliberately, including authentication callbacks, static aliases, websocket access, trusted upstream TLS and custom headers. Forward-auth sign-in and local redirects may have different intermediate responses from an nginx named location. Long-lived connections survive certificate renewal. Replacing the executable requires a service restart.
+
+The current deployment model is a single Linux host with local SQLite session storage. HTTP/3 supports ordinary HTTP request/response streaming. WebSocket upgrades use HTTP/1.1. DNS lookups for named backends use the system resolver. Gate tries up to four returned addresses on transport connection failure. Once connected, it never replays the request. The public VM fixtures cover independent protocol and login contracts. A host migration additionally needs the configured executable, its real file and socket permissions, representative application flows, and an earlier bootable generation available for rollback.

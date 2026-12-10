@@ -11,7 +11,8 @@ use pingora::{
     proxy::{ProxyHttp, Session},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    net::SocketAddr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -27,8 +28,11 @@ pub struct Gateway {
 }
 #[derive(Default)]
 pub struct Context {
+    host: Option<Text>,
     route: Option<&'static Route>,
     pool: Option<&'static Pool>,
+    endpoint: Option<&'static Endpoint>,
+    addresses: Option<VecDeque<SocketAddr>>,
     authority: String,
     target: String,
     user: Option<Identity>,
@@ -247,6 +251,22 @@ impl ProxyHttp for Gateway {
     fn new_ctx(&self) -> Context {
         Context::default()
     }
+    // Keep callback codes, signed query strings, and user-supplied paths out of the journal.
+    fn request_summary(&self, _: &Session, ctx: &Context) -> String {
+        format!(
+            "listener={} host={} route={}",
+            self.listener.name,
+            ctx.host.unwrap_or("-"),
+            ctx.route.map_or("-", |r| r.path)
+        )
+    }
+    async fn logging(&self, session: &mut Session, _: Option<&pingora::Error>, ctx: &mut Context) {
+        let status = session
+            .response_written()
+            .map(|h| h.status.as_u16())
+            .unwrap_or(0);
+        log::info!(target: "gate::access", "{} status={status}", self.request_summary(session,ctx));
+    }
     async fn request_filter(&self, s: &mut Session, ctx: &mut Context) -> Result<bool> {
         let req = s.req_header();
         let headers = &req.headers;
@@ -282,6 +302,7 @@ impl ProxyHttp for Gateway {
         }) else {
             return reply(s, 421, &[], "").await;
         };
+        ctx.host = Some(h.name);
         if self.listener.https
             && !self.bridge
             && s.digest()
@@ -585,19 +606,29 @@ impl ProxyHttp for Gateway {
     }
     async fn upstream_peer(&self, _: &mut Session, ctx: &mut Context) -> Result<Box<HttpPeer>> {
         let u = ctx.pool.ok_or_else(invalid)?;
-        let index = self.counters[u.name].fetch_add(1, Ordering::Relaxed) % u.endpoints.len();
-        let mut peer = match &u.endpoints[index] {
+        let endpoint = ctx.endpoint.get_or_insert_with(|| {
+            let index = self.counters[u.name].fetch_add(1, Ordering::Relaxed) % u.endpoints.len();
+            &u.endpoints[index]
+        });
+        let mut peer = match *endpoint {
             Endpoint::Unix(path) => HttpPeer::new_uds(path, false, String::new())?,
             Endpoint::Tcp(host, port) => {
-                let addr = tokio::time::timeout(
-                    Duration::from_secs(u.connect),
-                    tokio::net::lookup_host((*host, *port)),
-                )
-                .await
-                .ok()
-                .and_then(|v| v.ok())
-                .and_then(|mut v| v.next())
-                .ok_or_else(|| pingora::Error::new(ErrorType::HTTPStatus(503)))?;
+                let unavailable = || pingora::Error::new(ErrorType::HTTPStatus(503));
+                if ctx.addresses.is_none() {
+                    let resolved = tokio::time::timeout(
+                        Duration::from_secs(u.connect),
+                        tokio::net::lookup_host((*host, *port)),
+                    )
+                    .await
+                    .map_err(|_| unavailable())?
+                    .map_err(|_| unavailable())?;
+                    ctx.addresses = Some(resolved.collect());
+                }
+                let addr = ctx
+                    .addresses
+                    .as_mut()
+                    .and_then(VecDeque::pop_front)
+                    .ok_or_else(unavailable)?;
                 HttpPeer::new(addr, !u.sni.is_empty(), u.sni.into())
             }
         };
@@ -612,6 +643,37 @@ impl ProxyHttp for Gateway {
         peer.options.read_timeout = Some(u.timeout(ctx.ws));
         peer.options.write_timeout = Some(u.timeout(ctx.ws));
         Ok(Box::new(peer))
+    }
+    fn fail_to_connect(
+        &self,
+        _: &mut Session,
+        _: &HttpPeer,
+        ctx: &mut Context,
+        mut e: Box<pingora::Error>,
+    ) -> Box<pingora::Error> {
+        let more = ctx.addresses.as_ref().is_some_and(|a| !a.is_empty());
+        e.set_retry(
+            more && matches!(
+                e.etype(),
+                ErrorType::ConnectRefused
+                    | ErrorType::ConnectNoRoute
+                    | ErrorType::ConnectTimedout
+                    | ErrorType::ConnectError
+            ),
+        );
+        e
+    }
+    fn error_while_proxy(
+        &self,
+        _: &HttpPeer,
+        _: &mut Session,
+        mut e: Box<pingora::Error>,
+        _: &mut Context,
+        _: bool,
+    ) -> Box<pingora::Error> {
+        // Once connected, the backend may already have received the request.
+        e.set_retry(false);
+        e
     }
     async fn upstream_request_filter(
         &self,

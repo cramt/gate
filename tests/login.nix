@@ -20,7 +20,7 @@ pkgs.testers.runNixOSTest {
         mkdir -p /run/fixture
         cd /run/fixture
         if [ ! -e server.pem ]; then
-          openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=Gate-Test-CA -days 2 -keyout ca.key -out ca.pem
+          openssl req -x509 -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -newkey rsa:2048 -nodes -subj /CN=Gate-Test-CA -days 2 -keyout ca.key -out ca.pem
           openssl req -new -newkey rsa:2048 -nodes -subj /CN=app.test -keyout server.key -out leaf.csr
           echo 'subjectAltName=DNS:app.test,DNS:id.test,DNS:legacy.test' >ext
           openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile ext -out server.pem

@@ -1,7 +1,7 @@
 """Exercise the host-facing transports and application contracts inside the VM."""
 
 import base64, hashlib, http.client, json, os, ssl, subprocess, time
-from pathlib import Path
+
 
 ctx = ssl.create_default_context(cafile="/run/fixture/ca.pem")
 
@@ -24,7 +24,8 @@ sig = (
     .rstrip("=")
 )
 c, r = get(
-    "/files/sample.txt?filename=report.pdf&expires=" + expires + "&md5=" + sig, {"Range": "bytes=2-5"}
+    "/files/sample.txt?filename=report.pdf&expires=" + expires + "&md5=" + sig,
+    {"Range": "bytes=2-5"},
 )
 assert (r.status, r.read()) == (206, b"cdef")
 assert r.getheader("Content-Disposition") == "attachment; filename*=UTF-8''report%2Epdf"
@@ -50,8 +51,8 @@ assert (
     and "renewed=yes" in r.getheader("Set-Cookie")
 )
 c.close()
-c, r = get("/events")
 t = time.monotonic()
+c, r = get("/events")
 assert r.readline() == b"data: first\n" and time.monotonic() - t < 2
 assert b"data: last" in r.read()
 c.close()

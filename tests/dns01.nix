@@ -56,6 +56,14 @@ pkgs.testers.runNixOSTest (
       client.wait_for_file("/run/survived")
       assert client.succeed("systemctl show gate -p MainPID --value") == pid
       assert client.succeed(get + "--http3-only") == "3:204"
+      # A malformed replacement must retain the recently renewed chain in memory.
+      current = client.succeed(serial)
+      key = "/var/lib/acme/example.test/key.pem"
+      client.succeed("cp -L " + key + " /run/previous.key && printf invalid >" + key)
+      client.fail("systemctl reload gate")
+      assert client.succeed(serial) == current
+      assert client.succeed(get + "--http3-only") == "3:204"
+      client.succeed("cat /run/previous.key >" + key + " && systemctl reload gate")
     '';
   }
 )

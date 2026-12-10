@@ -219,7 +219,13 @@ impl Auth {
     ) -> Result<(String, String)> {
         let site = binding(h, p);
         let id = hash(&state);
-        let data:String=self.sql(move|db|Ok(db.query_row("DELETE FROM state WHERE id=?1 AND site=?2 AND kind=0 AND expires>?3 RETURNING data",params![id,site,now()],|r|r.get(0))?)).await?;
+        let data: String = self.sql(move |db| {
+            Ok(db.query_row(
+                "DELETE FROM state WHERE id=?1 AND site=?2 AND kind=0 AND expires>?3 RETURNING data",
+                params![id, site, now()],
+                |r| r.get(0),
+            )?)
+        }).await?;
         let tx: Pending = serde_json::from_str(&data)?;
         ensure!(tx.browser == hash(browser), "invalid browser");
         let client = CoreClient::from_provider_metadata(
@@ -286,10 +292,14 @@ impl Auth {
         let Some(s) = sid else { return Ok(None) };
         let id = hash(s);
         let site = binding(h, p);
-        self.sql(move|db|{
-      let v:Option<String>=db.query_row("UPDATE state SET seen=?3 WHERE id=?1 AND site=?2 AND kind=1 AND expires>?3 AND seen>?4 RETURNING data",params![id,site,now(),now()-1800],|r|r.get(0)).optional()?;
-      Ok(v.map(|s|serde_json::from_str(&s)).transpose()?)
-    }).await
+        self.sql(move |db| {
+            let v: Option<String> = db.query_row(
+                "UPDATE state SET seen=?3 WHERE id=?1 AND site=?2 AND kind=1 AND expires>?3 AND seen>?4 RETURNING data",
+                params![id, site, now(), now() - 1800],
+                |r| r.get(0),
+            ).optional()?;
+            Ok(v.map(|s| serde_json::from_str(&s)).transpose()?)
+        }).await
     }
     pub async fn logout(&self, sid: &str, identity: &Identity, csrf: &str) -> Result<()> {
         if csrf != identity.csrf {

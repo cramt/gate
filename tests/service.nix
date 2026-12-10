@@ -13,7 +13,7 @@ pkgs.testers.runNixOSTest {
       };
       upstreams.app.endpoints = [
         {
-          address = "127.0.0.1";
+          address = "localhost";
           port = 8100;
         }
       ];
