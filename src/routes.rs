@@ -8,6 +8,7 @@ use std::{collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 pub struct Rules {
+    pub hostname: http::HeaderValue,
     pub external: HashMap<Text, reqwest::Client>,
     patterns: HashMap<Text, Regex>,
     networks: HashMap<Text, ipnet::IpNet>,
@@ -16,7 +17,9 @@ pub struct Rules {
 }
 impl Rules {
     pub fn load() -> Result<Arc<Self>> {
+        let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")?;
         let mut v = Self {
+            hostname: http::HeaderValue::from_str(hostname.trim())?,
             external: Default::default(),
             patterns: Default::default(),
             networks: Default::default(),

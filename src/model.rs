@@ -38,6 +38,7 @@ pub struct Route {
     pub download_name: Text,
     pub signed: Text,
     pub nginx_key: bool,
+    pub pass_authorization: bool,
     pub drop_headers: &'static [Text],
     pub origin_up: Text,
     pub networks: &'static [Text],

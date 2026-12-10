@@ -76,6 +76,7 @@ pkgs.testers.runNixOSTest {
         publicOrigin = "https://legacy.test:9443";
         listeners = [ "edge" ];
         access = "legacy";
+        locations."/".passAuthorization = true;
         tls.files = {
           fullchainFile = "/run/fixture/server.pem";
           keyFile = "/run/fixture/server.key";

@@ -97,6 +97,7 @@ let
       nginx_key = boolToString (
         r.signedLink != null && cfg.signedLinks.${r.signedLink}.format == "nginx-set"
       );
+      pass_authorization = boolToString r.passAuthorization;
       drop_headers = strings r.dropRequestHeaders;
       origin_up = optionalString r.upstreamOrigin;
       networks = strings r.clientNetworks;

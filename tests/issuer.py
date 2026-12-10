@@ -71,6 +71,7 @@ class Handler(BaseHTTPRequestHandler):
                     dict(
                         path=self.path,
                         user=self.headers.get("X-User"),
+                        authorization=self.headers.get("Authorization"),
                         peer=self.headers.get("X-Forwarded-For"),
                         cookie=self.headers.get("Cookie"),
                         origin=self.headers.get("Origin"),

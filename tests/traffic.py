@@ -42,12 +42,18 @@ assert r.status == 302
 c.close()
 c, r = get(
     "/inspect",
-    {"Cookie": "fixture-session=valid", "X-User": "unverified"},
+    {
+        "Cookie": "fixture-session=valid",
+        "X-User": "unverified",
+        "Authorization": "App fixture",
+    },
     host="legacy.test",
 )
+legacy = json.load(r)
 assert (
     r.status == 200
-    and json.load(r)["user"] == "test-user"
+    and legacy["user"] == "test-user"
+    and legacy["authorization"] == "App fixture"
     and "renewed=yes" in r.getheader("Set-Cookie")
 )
 c.close()

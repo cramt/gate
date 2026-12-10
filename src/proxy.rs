@@ -733,7 +733,7 @@ impl ProxyHttp for Gateway {
         if !app_cookies.is_empty() {
             req.insert_header("cookie", app_cookies)?
         }
-        if ctx.protected {
+        if ctx.protected && !ctx.route.is_some_and(|r| r.pass_authorization) {
             req.remove_header("authorization");
         }
         if let Some(user) = &ctx.user {
@@ -780,7 +780,7 @@ impl ProxyHttp for Gateway {
             .and_then(|a| a.port_u16())
             .unwrap_or(if self.listener.https { 443 } else { 80 });
         req.insert_header("x-forwarded-port", port.to_string())?;
-        req.insert_header("x-forwarded-server", ctx.authority.as_str())?;
+        req.insert_header("x-forwarded-server", self.rules.hostname.clone())?;
         let authority = ctx.pool.unwrap().authority;
         req.insert_header(
             "host",

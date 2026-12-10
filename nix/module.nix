@@ -70,6 +70,7 @@ let
     ]) "default";
     maxBodyBytes = opt types.ints.unsigned 0;
     strictCookies = flag;
+    passAuthorization = flag;
     dropRequestHeaders = list;
     upstreamOrigin = optionalText;
   };
