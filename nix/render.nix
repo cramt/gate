@@ -1,19 +1,160 @@
-{ lib, pkgs, cfg, certs }:
+{
+  lib,
+  pkgs,
+  cfg,
+  certs,
+}:
 let
-  q = s: if builtins.match ".*[[:cntrl:]].*" s != null then throw "gate: control character in string" else builtins.toJSON s;
-  bool = lib.boolToString;
-  arr = f: xs: "&[" + lib.concatMapStringsSep "," f xs + "]";
-  named = f: attrs: arr (n: f n attrs.${n}) (builtins.attrNames attrs);
-  listeners = named (n: v: ''Listener{name:${q n},https:${bool (v.protocol == "https")},http3:${bool v.http3},binds:${arr (a: q ((if lib.hasInfix ":" a then "[${a}]" else a)+":${toString v.port}")) v.addresses}}'') cfg.listeners;
-  pools = named (n: v: ''Pool{name:${q n},sni:${q v.tls.serverName},ca:${q v.tls.caFile},authority:${q v.hostHeader},connect:${toString v.connectTimeoutSeconds},idle:${toString v.idleTimeoutSeconds},ws_idle:${toString v.websocketIdleTimeoutSeconds},endpoints:${arr (e: if e.unix != null then "Endpoint::Unix(${q e.unix})" else "Endpoint::Tcp(${q e.address},${toString e.port})") v.endpoints}}'') cfg.upstreams;
-  cert = h: if h.tls.useACMEHost != null then let d = certs.${h.tls.useACMEHost}.directory; in { fullchainFile="${d}/fullchain.pem"; keyFile="${d}/key.pem"; } else h.tls.files;
-  empty = v: if v == null then "" else v;
-  hdrs = m: arr (k: "(${q k},${q m.${k}})") (builtins.attrNames m);
-  route = h: p: pattern: r: ''Route{path:${q p},pattern:${bool pattern},exact:${bool (r.match=="exact")},upstream:${q (if r.proxyTo==null then "" else r.proxyTo)},status:${toString (if r.returnStatus==null then 0 else r.returnStatus)},strip:${bool r.stripPrefix},websocket:${bool r.websocket},policy:${q (if r.access==null then h.access else r.access)},rewrite:${q (empty r.rewritePath)},redirect:${q (if r.redirect==null then "" else r.redirect.target)},redirstatus:${toString (if r.redirect==null then 0 else r.redirect.status)},root:${q (if r.file==null then "" else r.file.root)},relative:${q (if r.file==null then "" else r.file.relative)},signed:${q (empty r.signedLink)},networks:${arr q r.clientNetworks},exclude:${arr q r.excludePrefix},req_headers:${hdrs r.requestHeaders},res_headers:${hdrs r.responseHeaders},cross:${bool r.rejectCrossSite},origin_policy:${q r.originPolicy},max_body:${toString r.maxBodyBytes},strict_cookies:${bool r.strictCookies},api:${bool (r.unauthenticated=="status401")}}'';
-  hosts = named (n: h: let c=cert h; in ''Host{name:${q n},origin:${q h.publicOrigin},listeners:${arr q h.listeners},aliases:${arr q h.serverAliases},redirect_http:${bool h.forceSSL},certificate:${if c == null then "None" else ''Some(Certificate{chain:${q c.fullchainFile},key:${q c.keyFile},roots:${q h.tls.trustBundleFile}})''},routes:${("&[" + lib.concatStringsSep "," ((lib.mapAttrsToList (p: route h p false) h.locations) ++ (map (r: route h r.regex true r) h.patterns)) + "]")}}'') cfg.virtualHosts;
-  providers = named (n: p: ''Provider{name:${q n},issuer:${q p.issuer},client:${q p.clientId},credential:${q ("oidc-"+n)},scopes:${arr q p.scopes},groups_claim:${q p.groupsClaim}}'') cfg.oidc.providers;
-  policies = named (n: p: ''Policy{name:${q n},provider:${q p.provider},groups:${arr q p.requireAnyGroup},identity:${bool p.passIdentity},legacy:${bool p.legacyIdentityHeaders},check:${q (if p.forwardAuth==null then "" else p.forwardAuth.checkUrl)},socket:${q (if p.forwardAuth==null then "" else empty p.forwardAuth.unixSocket)},login:${q (if p.forwardAuth==null then "" else p.forwardAuth.loginPath)}}'') cfg.accessPolicies;
-in pkgs.writeText "gate-site.rs" ''
+  quote =
+    s:
+    if builtins.match ".*[[:cntrl:]].*" s != null then
+      throw "gate: control character in string"
+    else
+      builtins.toJSON s;
+  inherit (lib) boolToString;
+  array = values: "&[" + lib.concatStringsSep ",\n" values + "]";
+  strings = values: array (map quote values);
+  optionalString = value: quote (if value == null then "" else value);
+  table = render: attrs: array (lib.mapAttrsToList render attrs);
+  struct =
+    name: fields:
+    name
+    + " {\n"
+    + lib.concatStringsSep ",\n" (lib.mapAttrsToList (key: value: "  ${key}: ${value}") fields)
+    + "\n}";
+  headers = attrs: array (lib.mapAttrsToList (name: value: "(${quote name}, ${quote value})") attrs);
+  listener =
+    name: l:
+    struct "Listener" {
+      name = quote name;
+      https = boolToString (l.protocol == "https");
+      http3 = boolToString l.http3;
+      compression = toString l.compressionLevel;
+      redirect_plain = boolToString l.redirectPlainHTTP;
+      binds = strings (
+        map (
+          addr: (if lib.hasInfix ":" addr then "[${addr}]" else addr) + ":${toString l.port}"
+        ) l.addresses
+      );
+    };
+  endpoint =
+    e:
+    if e.unix != null then
+      "Endpoint::Unix(${quote e.unix})"
+    else
+      "Endpoint::Tcp(${quote e.address}, ${toString e.port})";
+  pool =
+    name: u:
+    struct "Pool" {
+      name = quote name;
+      sni = quote u.tls.serverName;
+      ca = quote u.tls.caFile;
+      authority = quote u.hostHeader;
+      connect = toString u.connectTimeoutSeconds;
+      idle = toString u.idleTimeoutSeconds;
+      ws_idle = toString u.websocketIdleTimeoutSeconds;
+      endpoints = array (map endpoint u.endpoints);
+    };
+  certificate =
+    tls:
+    let
+      source =
+        if tls.useACMEHost == null then
+          tls.files
+        else
+          let
+            dir = certs.${tls.useACMEHost}.directory;
+          in
+          {
+            fullchainFile = "${dir}/fullchain.pem";
+            keyFile = "${dir}/key.pem";
+          };
+      fields = {
+        chain = quote source.fullchainFile;
+        key = quote source.keyFile;
+        roots = quote tls.trustBundleFile;
+      };
+    in
+    if source == null then "None" else "Some(${struct "Certificate" fields})";
+  route =
+    host: path: pattern: r:
+    struct "Route" {
+      path = quote path;
+      pattern = boolToString pattern;
+      exact = boolToString (r.match == "exact");
+      upstream = optionalString r.proxyTo;
+      status = toString (if r.returnStatus == null then 0 else r.returnStatus);
+      strip = boolToString r.stripPrefix;
+      websocket = boolToString r.websocket;
+      policy = quote (if r.access == null then host.access else r.access);
+      rewrite = optionalString r.rewritePath;
+      redirect = quote (if r.redirect == null then "" else r.redirect.target);
+      redirstatus = toString (if r.redirect == null then 0 else r.redirect.status);
+      root = quote (if r.file == null then "" else r.file.root);
+      download_name = quote (if r.file == null then "" else r.file.downloadNameParameter);
+      relative = quote (if r.file == null then "" else r.file.relative);
+      signed = optionalString r.signedLink;
+      nginx_key = boolToString (
+        r.signedLink != null && cfg.signedLinks.${r.signedLink}.format == "nginx-set"
+      );
+      drop_headers = strings r.dropRequestHeaders;
+      origin_up = optionalString r.upstreamOrigin;
+      networks = strings r.clientNetworks;
+      exclude = strings r.excludePrefix;
+      req_headers = headers r.requestHeaders;
+      res_headers = headers r.responseHeaders;
+      cross = boolToString r.rejectCrossSite;
+      origin_policy = quote r.originPolicy;
+      max_body = toString r.maxBodyBytes;
+      strict_cookies = boolToString r.strictCookies;
+      api = boolToString (r.unauthenticated == "status401");
+    };
+  host =
+    name: h:
+    struct "Host" {
+      name = quote name;
+      origin = quote h.publicOrigin;
+      listeners = strings h.listeners;
+      aliases = strings h.serverAliases;
+      redirect_http = boolToString h.forceSSL;
+      redirect_unsafe = boolToString h.redirectUnsafeMethods;
+      redirect_status = toString h.httpRedirectStatus;
+      certificate = certificate h.tls;
+      routes = array (
+        lib.mapAttrsToList (p: route h p false) h.locations ++ map (r: route h r.regex true r) h.patterns
+      );
+    };
+  provider =
+    name: p:
+    struct "Provider" {
+      name = quote name;
+      issuer = quote p.issuer;
+      client = quote p.clientId;
+      credential = quote ("oidc-" + name);
+      scopes = strings p.scopes;
+      groups_claim = quote p.groupsClaim;
+    };
+  policy =
+    name: p:
+    struct "Policy" {
+      name = quote name;
+      provider = quote p.provider;
+      groups = strings p.requireAnyGroup;
+      identity = boolToString p.passIdentity;
+      legacy = boolToString p.legacyIdentityHeaders;
+      check = quote (if p.forwardAuth == null then "" else p.forwardAuth.checkUrl);
+      socket = optionalString (if p.forwardAuth == null then null else p.forwardAuth.unixSocket);
+      login = quote (if p.forwardAuth == null then "" else p.forwardAuth.loginPath);
+    };
+  site = struct "Site" {
+    listeners = table listener cfg.listeners;
+    hosts = table host cfg.virtualHosts;
+    pools = table pool cfg.upstreams;
+    providers = table provider cfg.oidc.providers;
+    policies = table policy cfg.accessPolicies;
+  };
+in
+pkgs.writeText "gate-site.rs" ''
   use crate::model::*;
-  pub static SITE: Site = Site { listeners:${listeners}, hosts:${hosts}, pools:${pools}, providers:${providers}, policies:${policies} };
+  pub static SITE: Site = ${site};
 ''

@@ -1,7 +1,9 @@
 mod auth;
 mod model;
+mod plain;
 mod proxy;
 mod quic;
+mod ready;
 mod routes;
 mod site;
 mod tls;
@@ -17,23 +19,34 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     match std::env::args().nth(1).as_deref().unwrap_or("serve") {
         "describe" => {
+            use sha2::{Digest, Sha256};
+            println!(
+                "site sha256 {:x}",
+                Sha256::digest(include_bytes!("site.rs"))
+            );
             for l in SITE.listeners {
                 println!("listener {} {:?}", l.name, l.binds);
             }
             for h in SITE.hosts {
                 println!("host {} {}", h.name, h.origin);
                 for r in h.routes {
-                    println!(
-                        "  {} -> {}{} [{}]",
-                        r.path,
-                        r.upstream,
-                        if r.status != 0 {
-                            r.status.to_string()
-                        } else {
-                            String::new()
-                        },
-                        r.policy
-                    )
+                    let action = if !r.upstream.is_empty() {
+                        format!("proxy {}", r.upstream)
+                    } else if !r.redirect.is_empty() {
+                        format!("redirect {} {}", r.redirstatus, r.redirect)
+                    } else if !r.root.is_empty() {
+                        format!("file {}", r.root)
+                    } else {
+                        format!("return {}", r.status)
+                    };
+                    let matcher = if r.pattern {
+                        "regex"
+                    } else if r.exact {
+                        "exact"
+                    } else {
+                        "prefix"
+                    };
+                    println!("  {matcher} {} -> {action} [{}]", r.path, r.policy);
                 }
             }
             return Ok(());
@@ -66,6 +79,11 @@ fn main() -> Result<()> {
             &srv.configuration,
             proxy::Gateway::new(l, auth.clone(), false, rules.clone()),
         );
+        if l.redirect_plain {
+            service
+                .endpoints()
+                .set_pre_tls_callback(Arc::new(plain::Redirect(l)));
+        }
         for address in l.binds {
             let addr: std::net::SocketAddr = address.parse()?;
             let mut opt = TcpSocketOptions::default();
@@ -98,5 +116,6 @@ fn main() -> Result<()> {
             quic::start(l, cache.clone())?;
         }
     }
+    ready::notify()?;
     srv.run_forever()
 }

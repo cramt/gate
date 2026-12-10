@@ -6,6 +6,8 @@ pub struct Listener {
     pub binds: &'static [Text],
     pub https: bool,
     pub http3: bool,
+    pub redirect_plain: bool,
+    pub compression: u32,
 }
 #[derive(Debug)]
 pub struct Certificate {
@@ -21,6 +23,8 @@ pub struct Host {
     pub aliases: &'static [Text],
     pub certificate: Option<Certificate>,
     pub redirect_http: bool,
+    pub redirect_unsafe: bool,
+    pub redirect_status: u16,
     pub routes: &'static [Route],
 }
 #[derive(Debug)]
@@ -31,7 +35,11 @@ pub struct Route {
     pub redirstatus: u16,
     pub root: Text,
     pub relative: Text,
+    pub download_name: Text,
     pub signed: Text,
+    pub nginx_key: bool,
+    pub drop_headers: &'static [Text],
+    pub origin_up: Text,
     pub networks: &'static [Text],
     pub exclude: &'static [Text],
     pub req_headers: &'static [(Text, Text)],

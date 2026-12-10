@@ -81,9 +81,13 @@ impl Rules {
                     let secret = std::fs::read_to_string(
                         PathBuf::from(dir).join(format!("signed-{}", r.signed)),
                     )?;
-                    ensure!(!secret.trim_end().is_empty(), "empty signing credential");
-                    v.secrets
-                        .insert(r.signed, secret.trim_end().as_bytes().to_vec());
+                    let key = if r.nginx_key {
+                        nginx_key(&secret)?
+                    } else {
+                        secret.trim_end()
+                    };
+                    ensure!(!key.is_empty(), "empty signing credential");
+                    v.secrets.insert(r.signed, key.as_bytes().to_vec());
                 }
             }
         }
@@ -243,8 +247,13 @@ pub async fn file(s: &mut Session, r: &Route, relative: String) -> pingora::Resu
                 }
             });
         let Some((st, n)) = pair else {
-            return crate::proxy::reply(s, 416, &[("content-range", &format!("bytes */{len}"))], "")
-                .await;
+            return crate::proxy::reply(
+                s,
+                416,
+                &[("content-range", &format!("bytes */{len}"))],
+                "",
+            )
+            .await;
         };
         (st, n, 206)
     } else {
@@ -261,9 +270,25 @@ pub async fn file(s: &mut Session, r: &Route, relative: String) -> pingora::Resu
             format!("bytes {start}-{}/{len}", start + count - 1),
         )?;
     }
+    if !r.download_name.is_empty() {
+        let arg = crate::proxy::param(s.req_header().uri.query().unwrap_or(""), r.download_name);
+        let filename = arg
+            .as_deref()
+            .unwrap_or("")
+            .trim_start_matches(char::from(39));
+        let value = if filename.is_empty() {
+            "attachment".into()
+        } else {
+            let encoded =
+                percent_encoding::utf8_percent_encode(filename, percent_encoding::NON_ALPHANUMERIC);
+            format!("attachment; filename*=UTF-8''{encoded}")
+        };
+        h.insert_header("content-disposition", value)?;
+    }
     for &(k, v) in r.res_headers {
         h.insert_header(k, v)?;
     }
+    crate::proxy::advertise(s, &mut h)?;
     let empty = count == 0 || s.req_header().method == "HEAD";
     s.write_response_header(Box::new(h), empty).await?;
     if !empty {
@@ -288,4 +313,31 @@ pub async fn file(s: &mut Session, r: &Route, relative: String) -> pingora::Resu
         }
     }
     Ok(true)
+}
+
+fn nginx_key(s: &str) -> Result<&str> {
+    let v = s
+        .trim()
+        .strip_prefix("set")
+        .filter(|v| v.starts_with(char::is_whitespace))
+        .and_then(|s| s.trim_start().strip_prefix("$secure_link_secret"))
+        .filter(|s| s.starts_with(char::is_whitespace))
+        .and_then(|s| s.trim().strip_suffix(';'))
+        .context("expected single secure_link_secret declaration")?
+        .trim();
+    let v = v
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            v.strip_prefix((39u8) as char)
+                .and_then(|s| s.strip_suffix((39u8) as char))
+        })
+        .unwrap_or(v);
+    ensure!(
+        !v.is_empty()
+            && v.bytes()
+                .all(|b| b.is_ascii_graphic() && !b"\\;\"'$".contains(&b)),
+        "invalid signing credential syntax"
+    );
+    Ok(v)
 }

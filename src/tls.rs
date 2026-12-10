@@ -78,21 +78,33 @@ impl Pair {
 }
 #[derive(Default)]
 pub struct Certificates {
+    refresh_lock: std::sync::Mutex<()>,
     pairs: RwLock<HashMap<Text, Arc<Pair>>>,
 }
 impl Certificates {
     pub fn refresh(&self) -> Result<()> {
         let mut errors = Vec::new();
         let mut changes = Vec::new();
-        for host in SITE.hosts {
-            if let Some(c) = &host.certificate {
-                match Pair::load(
-                    c,
-                    std::iter::once(host.name).chain(host.aliases.iter().copied()),
-                ) {
-                    Ok(p) => changes.push((host.name, Arc::new(p))),
-                    Err(e) => errors.push(format!("{}: {e}", host.name)),
+        let _guard = self.refresh_lock.lock().unwrap();
+        let mut groups = HashMap::new();
+        for h in SITE.hosts {
+            if let Some(c) = &h.certificate {
+                groups
+                    .entry((c.chain, c.key, c.roots))
+                    .or_insert_with(Vec::new)
+                    .push(h);
+            }
+        }
+        for hosts in groups.values() {
+            let names = hosts
+                .iter()
+                .flat_map(|h| std::iter::once(h.name).chain(h.aliases.iter().copied()));
+            match Pair::load(hosts[0].certificate.as_ref().unwrap(), names) {
+                Ok(pair) => {
+                    let pair = Arc::new(pair);
+                    changes.extend(hosts.iter().map(|h| (h.name, pair.clone())));
                 }
+                Err(e) => errors.push(format!("{}: {e}", hosts[0].name)),
             }
         }
         self.pairs.write().unwrap().extend(changes);
@@ -180,11 +192,12 @@ impl TlsAccept for Handshake {
                 return;
             }
             let mut set = || {
+                ext::ssl_use_certificate(ssl, &p.chain[0])?;
+                ext::ssl_use_private_key(ssl, &p.key)?;
                 for x in p.chain.iter().skip(1) {
                     ext::ssl_add_chain_cert(ssl, x)?;
                 }
-                ext::ssl_use_certificate(ssl, &p.chain[0])?;
-                ext::ssl_use_private_key(ssl, &p.key)
+                Ok::<_, openssl::error::ErrorStack>(())
             };
             if let Err(e) = (set)() {
                 log::error!("TLS credential installation: {e}")

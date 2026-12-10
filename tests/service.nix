@@ -6,13 +6,26 @@ pkgs.testers.runNixOSTest {
     virtualisation.memorySize = 1024;
     services.gate = {
       enable = true;
-      listeners.test = { addresses = [ "127.0.0.1" ]; port = 8099; protocol = "http"; };
-      upstreams.app.endpoints = [ { address = "127.0.0.1"; port = 8100; } ];
+      listeners.test = {
+        addresses = [ "127.0.0.1" ];
+        port = 8099;
+        protocol = "http";
+      };
+      upstreams.app.endpoints = [
+        {
+          address = "127.0.0.1";
+          port = 8100;
+        }
+      ];
       virtualHosts."edge.test" = {
         publicOrigin = "http://edge.test:8099";
-        listeners = [ "test" ]; access = "public";
+        listeners = [ "test" ];
+        access = "public";
         locations."/".proxyTo = "app";
-        locations."/health" = { match = "exact"; returnStatus = 204; };
+        locations."/health" = {
+          match = "exact";
+          returnStatus = 204;
+        };
       };
     };
     systemd.services.backend = {

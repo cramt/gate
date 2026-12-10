@@ -75,3 +75,19 @@ To retain an existing OAuth2 Proxy deployment, define a policy with `forwardAuth
 Literal exact routes take precedence, followed by the ordered `virtualHosts.<host>.patterns` regex list and then the longest segment-prefix. Regex routes support capture expansion in rewrites, redirects and file paths. File serving uses Linux directory-relative opens and supports byte ranges. Input identity headers and Gate cookies are stripped before application forwarding.
 
 The module definitions are in [nix/module.nix](nix/module.nix). The test configurations are runnable fixtures for plain HTTP, TLS, QUIC, DNS issuance and OIDC. Run `nix flake check -L` on Linux with KVM. A production migration requires testing the actual application's routes, upstream permissions, authentication integration and cutover plan.
+
+### Operational settings
+
+| Setting | Behavior |
+| --- | --- |
+| `listeners.<name>.http3` | Binds UDP on the TLS port. TCP clients receive an Alt-Svc advertisement. |
+| `listeners.<name>.redirectPlainHTTP` | Redirects a cleartext request on the TLS port to the declared canonical origin with status 307. |
+| `listeners.<name>.compressionLevel` | Enables upstream response compression when positive. Zero disables it. |
+| `upstreams.<name>.endpoints` | Accepts TCP addresses or Unix sockets. Multiple endpoints rotate in declaration order. HTTPS pools require a verification name and can supply a private CA. |
+| `locations.<path>.websocket` | Allows HTTP/1.1 WebSocket upgrades. Ordinary response bodies, including server-sent events, stream through the proxy. |
+| `locations.<path>.signedLink` | Validates an expiring nginx-compatible download signature. File routes can use `file.downloadNameParameter` for an attachment filename. |
+| `locations.<path>.clientNetworks` | Restricts access by the connecting peer's IP. A client-supplied forwarding header cannot grant access. |
+
+Publish a new system generation for routing or authorization changes. Use a certificate reload for renewal. On first boot a TLS host becomes available once its certificate validates. A failed renewal retains the last verified pair until expiry. HTTP is available independently of certificate issuance. A service restart interrupts connections and persistent native sessions remain available for subsequent requests.
+
+The service test exercises the compiled module with a real upstream. The login test runs a local OpenID Provider and Chromium, then exercises restart, policy enforcement, OAuth2 Proxy compatibility, signed ranges, WebSocket, streaming and HTTP/3 uploads. The DNS test uses the Pebble ACME CA, a DNS challenge server and the NixOS ACME unit to renew a wildcard certificate while a TCP client keeps its connection.

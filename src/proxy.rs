@@ -87,6 +87,28 @@ pub(crate) fn param(q: &str, key: &str) -> Option<String> {
     let v = pairs.next()?.1;
     pairs.next().is_none().then(|| v.into_owned())
 }
+pub(crate) fn advertise(session: &Session, h: &mut ResponseHeader) -> Result<()> {
+    if let Some(sni) = session
+        .digest()
+        .and_then(|d| d.ssl_digest.as_ref())
+        .and_then(|d| d.extension.get::<String>())
+    {
+        if let Some(host) = SITE.hosts.iter().find(|host| {
+            (host.name == sni || host.aliases.contains(&sni.as_str()))
+                && SITE
+                    .listeners
+                    .iter()
+                    .any(|l| l.http3 && host.listeners.contains(&l.name))
+        }) {
+            if let Ok(origin) = url::Url::parse(host.origin) {
+                if let Some(port) = origin.port_or_known_default() {
+                    h.insert_header("alt-svc", format!("h3=\":{port}\"; ma=86400"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
 pub(crate) async fn reply(
     s: &mut Session,
     status: u16,
@@ -99,9 +121,10 @@ pub(crate) async fn reply(
     }
     h.insert_header("cache-control", "no-store")?;
     h.insert_header("referrer-policy", "no-referrer")?;
-    if status != 204 {
+    if status != 204 && status != 304 {
         h.insert_header("content-length", body.len().to_string())?
     }
+    advertise(s, &mut h)?;
     let empty = body.is_empty() || s.req_header().method == "HEAD";
     s.write_response_header(Box::new(h), empty).await?;
     if !empty {
@@ -214,6 +237,13 @@ impl Gateway {
 #[async_trait]
 impl ProxyHttp for Gateway {
     type CTX = Context;
+    fn init_downstream_modules(&self, modules: &mut pingora::modules::http::HttpModules) {
+        modules.add_module(
+            pingora::modules::http::compression::ResponseCompressionBuilder::enable(
+                self.listener.compression,
+            ),
+        );
+    }
     fn new_ctx(&self) -> Context {
         Context::default()
     }
@@ -283,10 +313,10 @@ impl ProxyHttp for Gateway {
         let suffix = req.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
         let safe = matches!(req.method.as_str(), "GET" | "HEAD");
         if redirect_http || h.name != name {
-            return if safe {
+            return if safe || h.redirect_unsafe {
                 reply(
                     s,
-                    308,
+                    h.redirect_status,
                     &[("location", &format!("{}{path}{suffix}", h.origin))],
                     "",
                 )
@@ -490,7 +520,8 @@ impl ProxyHttp for Gateway {
             }
         }
         if !r.root.is_empty() {
-            return crate::routes::file(s, r, crate::routes::expand(r.relative, &caps, &path)).await;
+            return crate::routes::file(s, r, crate::routes::expand(r.relative, &caps, &path))
+                .await;
         }
         if !r.redirect.is_empty() {
             let url = format!(
@@ -517,7 +548,11 @@ impl ProxyHttp for Gateway {
             }
         }
         let rewritten = if r.rewrite.is_empty() {
-            forward.to_owned()
+            if forward.starts_with('/') {
+                forward.to_owned()
+            } else {
+                format!("/{forward}")
+            }
         } else {
             crate::routes::expand(r.rewrite, &caps, &path)
         };
@@ -566,6 +601,12 @@ impl ProxyHttp for Gateway {
                 HttpPeer::new(addr, !u.sni.is_empty(), u.sni.into())
             }
         };
+        peer.group_key = SITE
+            .pools
+            .iter()
+            .position(|pool| pool.name == u.name)
+            .unwrap() as u64
+            + 1;
         peer.options.ca = self.rules.cas.get(u.name).cloned();
         peer.options.connection_timeout = Some(Duration::from_secs(u.connect));
         peer.options.read_timeout = Some(u.timeout(ctx.ws));
@@ -662,6 +703,7 @@ impl ProxyHttp for Gateway {
             s.client_addr().and_then(|a| a.as_inet()).map(|v| v.ip())
         };
         if let Some(ip) = ip {
+            req.insert_header("x-real-ip", ip.to_string())?;
             req.insert_header("x-forwarded-for", ip.to_string())?
         }
         req.insert_header(
@@ -669,6 +711,14 @@ impl ProxyHttp for Gateway {
             if self.listener.https { "https" } else { "http" },
         )?;
         req.insert_header("x-forwarded-host", ctx.authority.as_str())?;
+        let port = ctx
+            .authority
+            .parse::<Authority>()
+            .ok()
+            .and_then(|a| a.port_u16())
+            .unwrap_or(if self.listener.https { 443 } else { 80 });
+        req.insert_header("x-forwarded-port", port.to_string())?;
+        req.insert_header("x-forwarded-server", ctx.authority.as_str())?;
         let authority = ctx.pool.unwrap().authority;
         req.insert_header(
             "host",
@@ -679,6 +729,12 @@ impl ProxyHttp for Gateway {
             },
         )?;
         if let Some(r) = ctx.route {
+            for &k in r.drop_headers {
+                req.remove_header(k);
+            }
+            if !r.origin_up.is_empty() && req.headers.contains_key("origin") {
+                req.insert_header("origin", r.origin_up)?;
+            }
             for &(k, v) in r.req_headers {
                 if v.is_empty() {
                     req.remove_header(k);
@@ -692,10 +748,11 @@ impl ProxyHttp for Gateway {
     }
     async fn upstream_response_filter(
         &self,
-        _: &mut Session,
+        s: &mut Session,
         h: &mut ResponseHeader,
         ctx: &mut Context,
     ) -> Result<()> {
+        advertise(s, h)?;
         let cookies: Vec<_> = h
             .headers
             .get_all("set-cookie")
