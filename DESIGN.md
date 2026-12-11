@@ -26,6 +26,14 @@ Each host's literal paths appear in byte order, followed by regexes in declarati
 
 At startup, workers share the compiled tables and the runtime values prepared from them. The daemon also opens the credentials, certificate files and redb state that belong to the deployment. The renderer check compiles a synthetic site and reads its Rust values back, including Unicode, literal backslashes, capture substitutions and a referenced store file.
 
+## Concurrency
+
+[Ingress](src/ingress.rs) registers once with Pingora. Its work-stealing runtime uses the smaller of 16 and the available CPU count. All TCP listeners and private HTTP/3 bridges share these workers. Each keeps its own gateway, hostname bindings, transport callbacks, compression settings, upstream connections and round-robin counters. Adding a listener adds accept tasks without allocating another Pingora worker pool. Busy listeners can compete for CPU time.
+
+Each HTTP/3 listener still runs Quinn on a separate two-worker runtime. Blocking operations can create additional threads on demand. The worker limit applies only to the shared asynchronous Pingora pool.
+
+Ingress reports all child socket addresses to Pingora and passes the inherited socket table and shutdown signal to every child. A supervisor waits for the listening services to finish on shutdown. If one panics during binding or returns before shutdown, Gate exits with an error so systemd can restart the full set. The existing readiness check still waits for the configured sockets.
+
 ## Request handling
 
 TCP accepts HTTP/1.1 and negotiates HTTP/2 over TLS. An optional UDP endpoint accepts HTTP/3. QUIC verifies request authority against SNI and passes the request with its observed client address over a private listener-specific Unix socket. Both transports use Pingora's routing and authorization hooks.

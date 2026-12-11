@@ -1,15 +1,30 @@
 { pkgs, module }:
 pkgs.testers.runNixOSTest {
   name = "gate-service";
-  nodes.edge = { ... }: {
+  nodes.edge = { lib, ... }: {
     imports = [ module ];
     virtualisation.memorySize = 1024;
+    virtualisation.cores = 2;
+    # Remove the second address later to exercise a failed listener startup.
+    networking.interfaces.lo.ipv4.addresses = [ { address = "192.0.2.10"; prefixLength = 32; } ];
+    systemd.services.gate.serviceConfig.Restart = lib.mkForce "no";
     services.gate = {
       enable = true;
       listeners.test = {
         addresses = [ "127.0.0.1" ];
         port = 8099;
         protocol = "http";
+      };
+      listeners.other = {
+        addresses = [ "192.0.2.10" ];
+        port = 8101;
+        protocol = "http";
+      };
+      virtualHosts."other.test" = {
+        publicOrigin = "http://other.test:8101";
+        listeners = [ "other" ];
+        access = "public";
+        locations."/".returnStatus = 204;
       };
       upstreams.app.endpoints = [
         {
@@ -64,6 +79,10 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     edge.start()
     edge.wait_for_unit("gate.service")
+    # Count workers before any requests can start blocking helper threads.
+    pid = edge.succeed("systemctl show gate -p MainPID --value").strip()
+    workers = edge.succeed(f"grep -hx 'Gate ingress' /proc/{pid}/task/*/comm")
+    assert len(workers.splitlines()) == 2, workers
     edge.wait_for_open_port(8099)
     edge.wait_for_open_port(8100)
     base = "curl -sS --resolve edge.test:8099:127.0.0.1 http://edge.test:8099"
@@ -82,6 +101,23 @@ pkgs.testers.runNixOSTest {
     patterns = "curl -sS -H 'Host: PATTERNS.test:8099' -o /dev/null -w '%{http_code}' http://127.0.0.1:8099"
     assert edge.succeed(patterns + "/only") == "204"
     assert edge.succeed(patterns + "/health") == "404"
+    other = "curl -sS -o /dev/null -w '%{http_code}' http://192.0.2.10:8101/"
+    assert edge.succeed(other + " -H 'Host: other.test:8101'") == "204"
+    assert edge.succeed(other + " -H 'Host: edge.test:8099'") == "421"
+    assert edge.succeed("curl -sS -H 'Host: other.test:8101' -o /dev/null -w '%{http_code}' http://127.0.0.1:8099/") == "421"
     edge.succeed("systemctl reload gate")
+    edge.succeed("systemctl stop gate")
+    assert edge.succeed("systemctl show gate -p Result --value").strip() == "success"
+    edge.wait_for_closed_port(8099)
+    edge.wait_for_closed_port(8101, addr="192.0.2.10")
+
+    # Fail before the readiness timeout even when the other socket can bind.
+    edge.succeed("ip addr del 192.0.2.10/32 dev lo")
+    edge.fail("systemctl start gate", timeout=15)
+    edge.succeed("journalctl -u gate --no-pager | grep -F 'listener task failed'")
+    edge.wait_for_closed_port(8099)
+    edge.succeed("ip addr add 192.0.2.10/32 dev lo", "systemctl start gate")
+    assert edge.succeed(base + "/") == "from backend"
+    assert edge.succeed(other + " -H 'Host: other.test:8101'") == "204"
   '';
 }

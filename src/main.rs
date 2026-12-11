@@ -1,5 +1,6 @@
 mod auth;
 mod index;
+mod ingress;
 mod model;
 mod plain;
 mod proxy;
@@ -11,14 +12,9 @@ mod site;
 mod tls;
 use anyhow::{ensure, Result};
 use model::{Action, RouteMatch};
-use pingora::{
-    listeners::{tls::TlsSettings, TcpSocketOptions},
-    proxy::http_proxy_service,
-    server::{configuration::ServerConf, Server},
-};
-use routing::ListenerHosts;
+use pingora::server::{configuration::ServerConf, Server};
 use site::SITE;
-use std::sync::Arc;
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     match std::env::args().nth(1).as_deref().unwrap_or("serve") {
@@ -69,55 +65,7 @@ fn main() -> Result<()> {
     conf.graceful_shutdown_timeout_seconds = Some(30);
     let mut srv = Server::new_with_opt_and_conf(None, conf);
     srv.bootstrap();
-    let cache = Arc::new(tls::Certificates::default());
-    if let Err(e) = cache.refresh() {
-        log::warn!("{e}")
-    }
-    cache.control()?;
-    let auth = auth::Auth::open()?;
-    let rules = routes::Rules::load()?;
-    for l in SITE.listeners {
-        let hosts = Arc::new(ListenerHosts::new(l, SITE.hosts)?);
-        let mut service = http_proxy_service(
-            &srv.configuration,
-            proxy::Gateway::new(l, hosts.clone(), auth.clone(), false, rules.clone()),
-        );
-        if l.redirect_plain {
-            service
-                .endpoints()
-                .set_pre_tls_callback(Arc::new(plain::Redirect(hosts.clone())));
-        }
-        for address in l.binds {
-            let addr: std::net::SocketAddr = address.parse()?;
-            let mut opt = TcpSocketOptions::default();
-            if addr.is_ipv6() {
-                opt.ipv6_only = Some(true);
-            }
-            if l.https {
-                let mut settings =
-                    TlsSettings::with_callbacks(Box::new(tls::Handshake(hosts.clone())))?;
-                settings.set_cert_resolver(Arc::new(tls::Resolver(cache.clone(), hosts.clone())));
-                settings.enable_h2();
-                service.add_tls_with_settings(address, Some(opt), settings);
-            } else {
-                service.add_tcp_with_settings(address, opt);
-            }
-        }
-        srv.add_service(service);
-        if l.http3 {
-            let path = quic::socket(l);
-            let mut inner = http_proxy_service(
-                &srv.configuration,
-                proxy::Gateway::new(l, hosts.clone(), auth.clone(), true, rules.clone()),
-            );
-            inner.add_uds(
-                path.to_str().unwrap(),
-                Some(std::os::unix::fs::PermissionsExt::from_mode(0o600)),
-            );
-            srv.add_service(inner);
-            quic::start(l, cache.clone(), hosts, path)?;
-        }
-    }
+    srv.add_service(ingress::Ingress::new(&srv.configuration)?);
     ready::notify()?;
     srv.run_forever()
 }
