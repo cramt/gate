@@ -32,9 +32,9 @@ let
       }
     ];
   };
-  sourceFor =
+  evaluate =
     extra:
-    (import (pkgs.path + "/nixos/lib/eval-config.nix") {
+    import (pkgs.path + "/nixos/lib/eval-config.nix") {
       system = pkgs.stdenv.hostPlatform.system;
       modules = [
         module
@@ -59,7 +59,12 @@ let
         }
         extra
       ];
-    }).config.system.build.gateSource;
+    };
+  sourceFor = extra: (evaluate extra).config.system.build.gateSource;
+  options = lib.optionAttrSetToDocList { services.gate = (evaluate { }).options.services.gate; };
+  undocumented = map (o: o.name) (
+    builtins.filter (o: (o.description or null) == null || o.description == "") options
+  );
   invalid = [
     { services.gate.virtualHosts."render.test".locations."/proxy".access = "other"; }
     { services.gate.virtualHosts."render.test".locations."/empty".redirect.target = ""; }
@@ -98,6 +103,9 @@ let
     }
   '';
 in
+assert lib.assertMsg (
+  undocumented == [ ]
+) "Missing Gate option descriptions for ${lib.concatStringsSep ", " undocumented}";
 assert builtins.all (extra: !(builtins.tryEval (sourceFor extra).drvPath).success) invalid;
 assert !(builtins.tryEval (rust.string "line\nbreak")).success;
 assert builtins.getContext (rust.string (toString asset)) == builtins.getContext (toString asset);
