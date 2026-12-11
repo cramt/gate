@@ -38,6 +38,7 @@ gateCrane.buildPackage (
     cargoArtifacts = gateCrane.buildDepsOnly common;
     postPatch = lib.optionalString (site != null) "cp ${site} src/site.rs";
     meta.mainProgram = "gate";
+    meta.license = lib.licenses.gpl3Only;
     meta.platforms = lib.platforms.linux;
   }
 )

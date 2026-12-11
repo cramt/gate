@@ -8,8 +8,10 @@
 let
   inherit (lib) mkOption types mkIf;
   cfg = config.services.gate;
-  opt = type: default: mkOption { inherit type default; };
-  req = type: mkOption { inherit type; };
+  opt =
+    type: default: description:
+    mkOption { inherit type default description; };
+  req = type: description: mkOption { inherit type description; };
   sub = options: types.submodule { inherit options; };
   collection = opts: opt (types.attrsOf (sub opts)) { };
   list = opt (types.listOf types.str) [ ];
@@ -25,23 +27,32 @@ let
   );
   ident = s: builtins.match "[a-zA-Z0-9_-]+" s != null;
   hostName = s: builtins.match "[a-z0-9]([a-z0-9.-]*[a-z0-9])?" s != null;
+  # Literal locations and ordered regex patterns share the same actions and policy overrides.
   routeOpts = {
-    match = opt (types.enum [
-      "prefix"
-      "exact"
-    ]) "prefix";
-    access = optionalText;
-    proxyTo = optionalText;
+    match =
+      opt
+        (types.enum [
+          "prefix"
+          "exact"
+        ])
+        "prefix"
+        "Match a literal location exactly or as a path segment prefix. Patterns always use their regex.";
+    access = optionalText "Access policy for this route. Null inherits the host policy. Use `public` to allow anonymous requests.";
+    proxyTo = optionalText "Name of the upstream pool to receive matching requests. Choose exactly one of proxyTo, returnStatus, redirect or file.";
     returnStatus = opt (types.nullOr (
       types.addCheck types.int (s: s == 204 || (s >= 400 && s <= 599))
-    )) null;
-    unauthenticated = opt (types.enum [
-      "redirect"
-      "status401"
-    ]) "redirect";
-    websocket = flag;
-    stripPrefix = flag;
-    rewritePath = optionalText;
+    )) null "Send an empty response with status 204 or a status from 400 through 599.";
+    unauthenticated =
+      opt
+        (types.enum [
+          "redirect"
+          "status401"
+        ])
+        "redirect"
+        "Start login for eligible browser requests or always return 401 when the session is missing.";
+    websocket = flag "Allow HTTP/1.1 WebSocket upgrades on this route.";
+    stripPrefix = flag "Remove the matched literal prefix before proxying. The upstream path always starts with a slash.";
+    rewritePath = optionalText "Replace the upstream path, overriding stripPrefix. Use `{path}` for the normalized path or `$1` for a regex capture. Gate preserves the query string.";
     redirect = opt (types.nullOr (sub {
       status = opt (types.enum [
         301
@@ -49,30 +60,40 @@ let
         303
         307
         308
-      ]) 302;
-      target = req types.nonEmptyStr;
-    })) null;
+      ]) 302 "HTTP status for this redirect. Use 307 or 308 to preserve the request method.";
+      target = req types.nonEmptyStr "Absolute HTTP(S) URL or local path starting with a slash. Supports `{path}` and regex captures such as `$1`.";
+    })) null "Redirect the client to another URL and preserve the request query string.";
     file = opt (types.nullOr (sub {
-      root = req types.nonEmptyStr;
-      relative = req types.str;
-      downloadNameParameter = text;
-    })) null;
-    signedLink = optionalText;
-    clientNetworks = list;
-    excludePrefix = list;
-    requestHeaders = opt (types.attrsOf types.str) { };
-    responseHeaders = opt (types.attrsOf types.str) { };
-    rejectCrossSite = flag;
-    originPolicy = opt (types.enum [
-      "default"
-      "same-origin"
-      "same-origin-or-absent"
-    ]) "default";
-    maxBodyBytes = opt types.ints.unsigned 0;
-    strictCookies = flag;
-    passAuthorization = flag;
-    dropRequestHeaders = list;
-    upstreamOrigin = optionalText;
+      root = req types.nonEmptyStr "Directory containing the files. The Gate service must be able to read it.";
+      relative = req types.str "Path below the root. Use `{path}` or regex captures such as `$1` to select a file.";
+      downloadNameParameter = text "Query parameter supplying an attachment filename. Leave empty to serve the file inline.";
+    })) null "Serve a file below a fixed directory for GET and HEAD requests.";
+    signedLink = optionalText "Name of the signing key used to verify the `md5` and `expires` query parameters.";
+    clientNetworks = list "Allowed client IP networks in CIDR notation. An empty list allows any peer address.";
+    excludePrefix = list "Skip this route when the path starts with any listed string and continue matching other routes.";
+    requestHeaders =
+      opt (types.attrsOf types.str) { }
+        "Headers to set on the upstream request. An empty value removes the header.";
+    responseHeaders =
+      opt (types.attrsOf types.str) { }
+        "Headers to set on proxied responses, local status replies and file responses.";
+    rejectCrossSite = flag "Reject requests marked `cross-site` by the Sec-Fetch-Site header.";
+    originPolicy =
+      opt
+        (types.enum [
+          "default"
+          "same-origin"
+          "same-origin-or-absent"
+        ])
+        "default"
+        "Check Origin against the public origin. The default checks native OIDC WebSockets and methods other than GET, HEAD and OPTIONS. The explicit modes check every request and differ on missing Origin.";
+    maxBodyBytes =
+      opt types.ints.unsigned 0
+        "Maximum request body size in bytes. Zero disables the route limit.";
+    strictCookies = flag "Set Secure, HttpOnly and SameSite=Strict on cookies returned by the upstream.";
+    passAuthorization = flag "Preserve the client's Authorization header on a protected route when the backend also authenticates requests.";
+    dropRequestHeaders = list "Header names to remove before applying upstreamOrigin and requestHeaders.";
+    upstreamOrigin = optionalText "Replace an existing Origin header when forwarding to the backend. Empty leaves it unchanged.";
   };
   hosts = builtins.attrValues cfg.virtualHosts;
   acme = config.security.acme.certs;
@@ -315,104 +336,141 @@ in
 {
   options.services.gate = {
     enable = lib.mkEnableOption "Gate compiled reverse proxy";
-    supplementaryGroups = list;
+    supplementaryGroups = list "Extra groups for the Gate service, for example to reach an upstream Unix socket.";
     signedLinks = collection {
-      secretFile = req privatePath;
+      secretFile = req privatePath "Absolute path outside the Nix store to a signing secret loaded by systemd.";
       format = opt (types.enum [
         "raw"
         "nginx-set"
-      ]) "raw";
-    };
+      ]) "raw" "Read a raw secret or extract the secure link secret from an nginx set directive.";
+    } "Named secrets for expiring download links. Select a key with the route's signedLink option.";
     listeners = collection {
-      addresses = req (types.listOf types.str);
-      port = req types.port;
-      protocol = req (
-        types.enum [
-          "http"
-          "https"
-        ]
-      );
-      openFirewall = flag;
-      http3 = flag;
-      redirectPlainHTTP = flag;
-      compressionLevel = opt (types.ints.between 0 9) 0;
-    };
+      addresses = req (types.listOf types.str) "IPv4 or IPv6 addresses to bind. Write IPv6 addresses without brackets.";
+      port = req types.port "TCP port to listen on. HTTP/3 also uses this port over UDP.";
+      protocol = req (types.enum [
+        "http"
+        "https"
+      ]) "Accept plain HTTP or serve HTTPS with certificates supplied by the virtual hosts.";
+      openFirewall = flag "Open the TCP port in the NixOS firewall and the UDP port when HTTP/3 is enabled.";
+      http3 = flag "Accept HTTP/3 over QUIC and advertise it to clients of this HTTPS listener.";
+      redirectPlainHTTP = flag "Redirect plain HTTP requests arriving on this HTTPS port to the canonical origin with status 307.";
+      compressionLevel =
+        opt (types.ints.between 0 9) 0
+          "Response compression level from 0 to 9. Zero disables compression.";
+    } "Named sockets shared by virtual hosts. Each address and port combination must be unique.";
     upstreams = collection {
-      endpoints = req (
-        types.listOf (sub {
-          address = optionalText;
-          port = opt (types.nullOr types.port) null;
-          unix = optionalText;
-        })
-      );
+      endpoints = req (types.listOf (sub {
+        address = optionalText "Backend hostname or IP address, without a scheme or port.";
+        port = opt (types.nullOr types.port) null "TCP port of this backend.";
+        unix = optionalText "Absolute path to a Unix socket serving plain HTTP. Omit address and port.";
+      })) "Backend addresses in round-robin order. Specify either address and port or a Unix socket.";
       protocol = opt (types.enum [
         "http"
         "https"
-      ]) "http";
-      tls.serverName = text;
-      tls.caFile = text;
-      hostHeader = text;
-      connectTimeoutSeconds = opt types.ints.positive 5;
-      idleTimeoutSeconds = opt types.ints.positive 60;
-      websocketIdleTimeoutSeconds = opt types.ints.positive 3600;
-    };
-    virtualHosts = collection {
-      listeners = req (types.listOf types.str);
-      publicOrigin = req types.str;
-      access = req types.str;
-      serverAliases = list;
-      forceSSL = flag;
-      redirectUnsafeMethods = flag;
-      httpRedirectStatus = opt (types.enum [
-        301
-        302
-        307
-        308
-      ]) 308;
-      tls.useACMEHost = optionalText;
-      tls.files = opt (types.nullOr (sub {
-        fullchainFile = req types.str;
-        keyFile = req privatePath;
-        readGroup = optionalText;
-      })) null;
-      tls.trustBundleFile = text;
-      locations = collection routeOpts;
-      patterns = opt (types.listOf (sub (routeOpts // { regex = req types.str; }))) [ ];
-    };
+      ]) "http" "Protocol for connections from Gate to this pool, independent of the public listener.";
+      tls.serverName = text "Name used for TLS SNI and certificate verification. Required for HTTPS and empty for HTTP.";
+      tls.caFile = text "PEM trust bundle for the upstream. Empty uses the default trust roots.";
+      hostHeader = text "Host header sent to the backend. Empty preserves the client request authority.";
+      connectTimeoutSeconds =
+        opt types.ints.positive 5
+          "Timeout in seconds for address resolution and for establishing a backend connection.";
+      idleTimeoutSeconds =
+        opt types.ints.positive 60
+          "Read and write timeouts in seconds for ordinary upstream requests.";
+      websocketIdleTimeoutSeconds =
+        opt types.ints.positive 3600
+          "Read and write timeouts in seconds for upgraded WebSocket connections.";
+    } "Named backend pools referenced by proxyTo.";
+    virtualHosts =
+      collection
+        {
+          listeners = req (types.listOf types.str) "Names of the listeners that serve this host. Combining HTTP and HTTPS requires forceSSL.";
+          publicOrigin = req types.str "Canonical scheme and hostname, including any nonstandard public port, without a trailing slash. Used for redirects, origin checks and OIDC callbacks.";
+          access = req types.str "Default policy for all routes on this host. Use `public` or the name of an access policy.";
+          serverAliases = list "Alternate hostnames that redirect to the canonical origin. The TLS certificate must cover these names too.";
+          forceSSL = flag "Redirect requests on the host's HTTP listeners to its HTTPS origin.";
+          redirectUnsafeMethods = flag "Also redirect methods other than GET and HEAD for aliases and HTTP upgrades. Otherwise Gate rejects them with 403.";
+          httpRedirectStatus = opt (types.enum [
+            301
+            302
+            307
+            308
+          ]) 308 "Status code for canonical host and HTTP-to-HTTPS redirects.";
+          tls.useACMEHost = optionalText "Name of a certificate in security.acme.certs. Choose either this option or tls.files for HTTPS.";
+          tls.files = opt (types.nullOr (sub {
+            fullchainFile = req types.str "PEM file containing the leaf certificate followed by its intermediate certificates.";
+            keyFile = req privatePath "Absolute path outside the Nix store to the matching PEM private key.";
+            readGroup = optionalText "Group that grants the Gate service read access to the certificate and private key.";
+          })) null "Explicit certificate and key files for HTTPS when using an external certificate manager.";
+          tls.trustBundleFile = text "PEM trust roots for validating this host's certificate at load time. Empty uses system roots.";
+          locations = collection routeOpts "Routes keyed by literal path. Gate tries exact matches, then patterns, then the longest matching segment prefix.";
+          patterns =
+            opt
+              (types.listOf (
+                sub (
+                  routeOpts
+                  // {
+                    regex = req types.str "Rust regular expression matched against the normalized path. Anchor it with ^ to match from the start.";
+                  }
+                )
+              ))
+              [ ]
+              "Regex routes tested in list order. The first eligible match wins. Each pattern supports the same actions as a location.";
+        }
+        "Sites keyed by lowercase canonical hostname. Each host selects listeners, an access policy and routes.";
     oidc.providers = collection {
-      issuer = req types.str;
-      clientId = req types.str;
-      clientSecretFile = req privatePath;
-      scopes = opt (types.listOf types.str) [ "openid" ];
-      groupsClaim = text;
+      issuer = req types.str "HTTPS issuer URL used for discovery and ID token validation.";
+      clientId = req types.str "Client identifier registered with the identity provider.";
+      clientSecretFile = req privatePath "Absolute path outside the Nix store to the client secret. systemd loads the file as a service credential.";
+      scopes = opt (types.listOf types.str) [
+        "openid"
+      ] "Scopes requested at login. Include `openid` and any scopes needed for identity or group claims.";
+      groupsClaim = text "Name of the ID token claim containing an array of group names. Required for requireAnyGroup.";
       signingAlgorithm = opt (types.enum [
         "RS256"
         "ES256"
-      ]) "RS256";
-      sharedCallback = opt (types.nullOr (sub {
-        host = req types.str;
-        path = req types.str;
-      })) null;
-    };
-    accessPolicies = collection {
-      provider = text;
-      forwardAuth = opt (types.nullOr (sub {
-        checkUrl = req types.nonEmptyStr;
-        unixSocket = optionalText;
-        loginPath = opt types.str "/oauth2/start";
-      })) null;
-      requireAnyGroup = list;
-      passIdentity = flag;
-      legacyIdentityHeaders = flag;
-      legacyUserClaim = opt (types.enum [
-        "sub"
-        "preferred_username"
-      ]) "preferred_username";
-      legacyEmailClaim = opt (types.enum [
-        "email"
-        "preferred_username"
-      ]) "email";
-    };
+      ]) "RS256" "Accepted signing algorithm for ID tokens from this provider.";
+      sharedCallback =
+        opt
+          (types.nullOr (sub {
+            host = req types.str "Configured HTTPS virtual host that receives the shared callback.";
+            path = req types.str "Unique callback path on that host, outside the reserved `/_gate/` prefix.";
+          }))
+          null
+          "Register one callback for several hosts. By default each host receives its own callback at `/_gate/oidc/callback`.";
+    } "Named OpenID Connect clients. A protected host uses one provider across its native policies.";
+    accessPolicies =
+      collection
+        {
+          provider = text "Name of the native OIDC provider. Leave empty when using forwardAuth.";
+          forwardAuth =
+            opt
+              (types.nullOr (sub {
+                checkUrl = req types.nonEmptyStr "Absolute URL of the authentication check endpoint, including its path.";
+                unixSocket = optionalText "Optional Unix socket for reaching the authentication service instead of TCP.";
+                loginPath =
+                  opt types.str "/oauth2/start"
+                    "Local sign-in path for eligible requests when the external check returns 401.";
+              }))
+              null
+              "Delegate authentication to an external HTTP service. A successful 2xx check admits the request.";
+          requireAnyGroup = list "Allow a native OIDC user who belongs to at least one listed group. Empty accepts any authenticated user.";
+          passIdentity = flag "Send X-Gate-Issuer and X-Gate-Subject to the upstream. With forwardAuth these identify the policy and the returned user.";
+          legacyIdentityHeaders = flag "Also send X-User, X-Email and their X-Forwarded variants when available. This enables the Gate identity headers too.";
+          legacyUserClaim =
+            opt
+              (types.enum [
+                "sub"
+                "preferred_username"
+              ])
+              "preferred_username"
+              "OIDC claim for the legacy user headers. A missing preferred username falls back to the subject.";
+          legacyEmailClaim = opt (types.enum [
+            "email"
+            "preferred_username"
+          ]) "email" "Use the verified email or the preferred username for the legacy email headers.";
+        }
+        "Named rules referenced by host or route access. The name `public` is reserved for anonymous access.";
   };
   config = mkIf cfg.enable {
     assertions = checks;
