@@ -91,10 +91,8 @@ fn main() -> Result<()> {
                 opt.ipv6_only = Some(true);
             }
             if l.https {
-                let mut settings =
-                    TlsSettings::with_callbacks(Box::new(tls::Handshake(cache.clone(), l.name)))?;
-                settings.set_options(openssl::ssl::SslOptions::NO_TICKET);
-                settings.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::OFF);
+                let mut settings = TlsSettings::with_callbacks(Box::new(tls::Handshake))?;
+                settings.set_cert_resolver(Arc::new(tls::Resolver(cache.clone(), l.name)));
                 settings.enable_h2();
                 service.add_tls_with_settings(address, Some(opt), settings);
             } else {

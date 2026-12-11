@@ -26,6 +26,7 @@ pkgs.testers.runNixOSTest {
           openssl req -new -newkey rsa:2048 -nodes -subj /CN=app.test -keyout server.key -out leaf.csr
           echo 'subjectAltName=DNS:app.test,DNS:id.test,DNS:legacy.test,DNS:central.test,DNS:shared.test' >ext
           openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile ext -out server.pem
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=Unrelated-CA -days 2 -keyout other.key -out other.pem
           printf fixture-pass >client-secret
           printf 'set $secure_link_secret "fixture-signing-key";' >signed
           printf 'abcdefghij' >sample.txt
@@ -125,12 +126,14 @@ pkgs.testers.runNixOSTest {
         tls.trustBundleFile = "/run/fixture/ca.pem";
         locations."/".proxyTo = "app";
       };
-      upstreams.app.endpoints = [
-        {
-          address = "127.0.0.1";
-          port = 8100;
-        }
-      ];
+      upstreams = lib.genAttrs [ "trusted" "wrong-name" "wrong-ca" ] (name: {
+        endpoints = [ { address = "127.0.0.1"; port = 9444; } ];
+        protocol = "https";
+        tls.serverName = if name == "wrong-name" then "unknown.test" else "id.test";
+        tls.caFile = if name == "wrong-ca" then "/run/fixture/other.pem" else "/run/fixture/ca.pem";
+      }) // {
+        app.endpoints = [ { address = "127.0.0.1"; port = 8100; } ];
+      };
       virtualHosts."app.test" = {
         listeners = [ "edge" ];
         publicOrigin = "https://app.test:9443";
@@ -141,6 +144,9 @@ pkgs.testers.runNixOSTest {
         };
         tls.trustBundleFile = "/run/fixture/ca.pem";
         locations."/".proxyTo = "app";
+        locations."/trusted/" = { access = "public"; proxyTo = "trusted"; stripPrefix = true; };
+        locations."/wrong-name/" = { access = "public"; proxyTo = "wrong-name"; stripPrefix = true; };
+        locations."/wrong-ca/" = { access = "public"; proxyTo = "wrong-ca"; stripPrefix = true; };
         locations."/admin" = {
           access = "admin";
           proxyTo = "app";

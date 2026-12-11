@@ -1,6 +1,6 @@
 """Exercise the host-facing transports and application contracts inside the VM."""
 
-import base64, hashlib, http.client, json, os, ssl, subprocess, time
+import base64, hashlib, http.client, json, os, socket, ssl, subprocess, time
 
 
 ctx = ssl.create_default_context(cafile="/run/fixture/ca.pem")
@@ -12,6 +12,35 @@ def get(path, headers=None, host="app.test"):
     r = c.getresponse()
     return c, r
 
+
+# A fresh handshake must consult the certificate resolver even after rotation.
+for version in [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3]:
+    client = ssl.create_default_context(cafile="/run/fixture/ca.pem")
+    client.minimum_version = client.maximum_version = version
+    previous = None
+    for _ in range(2):
+        with socket.create_connection(("app.test", 9443), timeout=5) as tcp:
+            with client.wrap_socket(tcp, server_hostname="app.test", session=previous) as tls:
+                tls.sendall(b"GET /api HTTP/1.1\r\nHost: app.test:9443\r\nConnection: close\r\n\r\n")
+                response = http.client.HTTPResponse(tls)
+                response.begin()
+                assert response.status == 401
+                response.read()
+                assert not tls.session_reused
+                previous = tls.session
+                assert not previous.has_ticket
+
+c, r = get("/api", {"Host": "legacy.test:9443"})
+assert r.status == 421
+c.close()
+
+for pool in ["trusted", "wrong-name", "wrong-ca"]:
+    c, r = get("/" + pool + "/.well-known/openid-configuration")
+    if pool == "trusted":
+        assert r.status == 200 and json.load(r)["issuer"] == "https://id.test:9444"
+    else:
+        assert 500 <= r.status < 600, (pool, r.status)
+    c.close()
 
 expires = str(int(time.time()) + 120)
 sig = (

@@ -2,18 +2,20 @@ use crate::{model::*, site::SITE};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use md5::{Digest, Md5};
+use pingora::utils::tls::WrappedX509;
 use pingora::{http::ResponseHeader, proxy::Session};
 use regex::{Captures, Regex};
 use std::{collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use x509_parser::prelude::{FromDer, X509Certificate};
 pub struct Rules {
     pub hostname: http::HeaderValue,
     pub external: HashMap<Text, reqwest::Client>,
     patterns: HashMap<Text, Regex>,
     networks: HashMap<Text, ipnet::IpNet>,
     secrets: HashMap<Text, Vec<u8>>,
-    pub cas: HashMap<Text, Arc<Box<[openssl::x509::X509]>>>,
+    pub cas: HashMap<Text, Arc<[WrappedX509]>>,
 }
 impl Rules {
     pub fn load() -> Result<Arc<Self>> {
@@ -45,13 +47,17 @@ impl Rules {
         }
         for pool in SITE.pools {
             if !pool.ca.is_empty() {
-                v.cas.insert(
-                    pool.name,
-                    Arc::new(
-                        openssl::x509::X509::stack_from_pem(&std::fs::read(pool.ca)?)?
-                            .into_boxed_slice(),
-                    ),
-                );
+                let certs = crate::tls::read_chain(pool.ca)?
+                    .into_iter()
+                    .map(|cert| {
+                        WrappedX509::try_new(cert.to_vec(), |der| {
+                            X509Certificate::from_der(der)
+                                .map(|(_, x509)| x509)
+                                .map_err(|_| anyhow::anyhow!("invalid upstream CA certificate"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                v.cas.insert(pool.name, certs.into());
             }
         }
         for h in SITE.hosts {

@@ -1,18 +1,13 @@
 use crate::{model::*, site::SITE};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use async_trait::async_trait;
-use openssl::{
-    asn1::Asn1Time,
-    pkey::{PKey, Private},
-    ssl::NameType,
-    stack::Stack,
-    x509::{
-        store::X509StoreBuilder, verify::X509VerifyParam, X509PurposeId, X509StoreContext, X509,
-    },
-};
-use pingora::{
-    listeners::TlsAccept,
-    tls::{ext, ssl::SslRef},
+use pingora::{listeners::TlsAccept, protocols::tls::TlsRef};
+use rustls::{
+    client::{verify_server_cert_signed_by_trust_anchor, verify_server_name},
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+    server::ParsedCertificate,
+    sign::CertifiedKey,
+    RootCertStore,
 };
 use std::{
     any::Any,
@@ -24,55 +19,58 @@ use std::{
     sync::{Arc, RwLock},
     time::Duration,
 };
+use x509_parser::prelude::{FromDer, X509Certificate};
 struct Pair {
-    quic: Arc<rustls::sign::CertifiedKey>,
-    chain: Vec<X509>,
-    key: PKey<Private>,
+    key: Arc<CertifiedKey>,
+    valid_from: i64,
+    valid_until: i64,
 }
+
+pub fn read_chain(path: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let chain = CertificateDer::pem_file_iter(path)?.collect::<Result<Vec<_>, _>>()?;
+    ensure!(!chain.is_empty(), "empty certificate file: {path}");
+    Ok(chain)
+}
+
 impl Pair {
     fn load(c: &Certificate, names: impl Iterator<Item = Text>) -> Result<Self> {
-        let chain = X509::stack_from_pem(&fs::read(c.chain)?)?;
-        let leaf = chain.first().context("empty certificate chain")?;
-        let key = PKey::private_key_from_pem(&fs::read(c.key)?)?;
-        ensure!(
-            leaf.public_key()?.public_eq(&key),
-            "certificate/key mismatch"
-        );
-        let mut intermediates = Stack::new()?;
-        for cert in chain.iter().skip(1) {
-            intermediates.push(cert.clone())?;
-        }
-        for name in names {
-            let mut roots = X509StoreBuilder::new()?;
-            if c.roots.is_empty() {
-                roots.set_default_paths()?;
-            } else {
-                for root in X509::stack_from_pem(&fs::read(c.roots)?)? {
-                    roots.add_cert(root)?;
-                }
+        let chain = read_chain(c.chain)?;
+        let key = PrivateKeyDer::from_pem_file(c.key)?;
+        let provider = rustls::crypto::ring::default_provider();
+        let mut roots = RootCertStore::empty();
+        if c.roots.is_empty() {
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        } else {
+            for cert in read_chain(c.roots)? {
+                roots.add(cert)?;
             }
-            let mut p = X509VerifyParam::new()?;
-            p.set_host(name)?;
-            p.set_purpose(X509PurposeId::SSL_SERVER)?;
-            roots.set_param(&p)?;
-            let store = roots.build();
-            ensure!(
-                X509StoreContext::new()?.init(&store, leaf, &intermediates, |v| v.verify_cert())?,
-                "untrusted, expired or incorrect certificate for {name}"
-            );
         }
-        let quic = rustls::sign::CertifiedKey::from_der(
-            chain
-                .iter()
-                .map(|c| c.to_der().map(Into::into))
-                .collect::<std::result::Result<_, _>>()?,
-            rustls::pki_types::PrivatePkcs8KeyDer::from(key.private_key_to_pkcs8()?).into(),
-            &rustls::crypto::ring::default_provider(),
+        ensure!(!roots.is_empty(), "empty trust store");
+        let leaf = ParsedCertificate::try_from(&chain[0])?;
+        verify_server_cert_signed_by_trust_anchor(
+            &leaf,
+            &roots,
+            &chain[1..],
+            UnixTime::now(),
+            provider.signature_verification_algorithms.all,
         )?;
+        for name in names {
+            verify_server_name(&leaf, &ServerName::try_from(name)?)?;
+        }
+        let mut valid_from = i64::MIN;
+        let mut valid_until = i64::MAX;
+        for cert in &chain {
+            let (_, parsed) = X509Certificate::from_der(cert.as_ref())
+                .map_err(|_| anyhow::anyhow!("invalid X.509 certificate"))?;
+            valid_from = valid_from.max(parsed.validity.not_before.timestamp());
+            valid_until = valid_until.min(parsed.validity.not_after.timestamp());
+        }
+        let key = CertifiedKey::from_der(chain, key, &provider)?;
+        key.keys_match()?;
         Ok(Self {
-            chain,
-            key,
-            quic: Arc::new(quic),
+            key: Arc::new(key),
+            valid_from,
+            valid_until,
         })
     }
 }
@@ -166,51 +164,14 @@ pub fn command(cmd: u8) -> Result<()> {
     );
     Ok(())
 }
-pub struct Handshake(pub Arc<Certificates>, pub Text);
+pub struct Handshake;
 #[async_trait]
 impl TlsAccept for Handshake {
-    async fn certificate_callback(&self, ssl: &mut SslRef) {
-        let Some(name) = ssl.servername(NameType::HOST_NAME) else {
-            return;
-        };
-        let Some(h) = SITE.hosts.iter().find(|h| {
-            h.listeners.contains(&self.1)
-                && (h.name.eq_ignore_ascii_case(name)
-                    || h.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
-        }) else {
-            return;
-        };
-        let cache = self.0.pairs.read().unwrap();
-        if let Some(p) = cache.get(h.name) {
-            let Ok(now) = Asn1Time::days_from_now(0) else {
-                return;
-            };
-            if p.chain
-                .iter()
-                .any(|x| x.not_after() <= now.as_ref() || x.not_before() > now.as_ref())
-            {
-                return;
-            }
-            let mut set = || {
-                ext::ssl_use_certificate(ssl, &p.chain[0])?;
-                ext::ssl_use_private_key(ssl, &p.key)?;
-                for x in p.chain.iter().skip(1) {
-                    ext::ssl_add_chain_cert(ssl, x)?;
-                }
-                Ok::<_, openssl::error::ErrorStack>(())
-            };
-            if let Err(e) = (set)() {
-                log::error!("TLS credential installation: {e}")
-            }
-        }
-    }
     async fn handshake_complete_callback(
         &self,
-        ssl: &SslRef,
+        tls: &TlsRef,
     ) -> Option<Arc<dyn Any + Send + Sync>> {
-        Some(Arc::new(
-            ssl.servername(NameType::HOST_NAME)?.to_ascii_lowercase(),
-        ))
+        Some(Arc::new(tls.server_name()?.to_ascii_lowercase()))
     }
 }
 
@@ -233,10 +194,7 @@ impl rustls::server::ResolvesServerCert for Resolver {
         })?;
         let pairs = self.0.pairs.read().ok()?;
         let p = pairs.get(h.name)?;
-        let now = Asn1Time::days_from_now(0).ok()?;
-        p.chain
-            .iter()
-            .all(|x| x.not_before() <= now.as_ref() && x.not_after() > now.as_ref())
-            .then(|| p.quic.clone())
+        let now = UnixTime::now().as_secs() as i64;
+        (p.valid_from <= now && now < p.valid_until).then(|| p.key.clone())
     }
 }

@@ -16,6 +16,8 @@ TCP accepts HTTP/1.1 and negotiates HTTP/2 over TLS. An optional UDP endpoint ac
 
 Gate resolves the authority on the receiving listener, checks the canonical port, and normalizes the path before matching. Exact matches win, then regexes in declaration order, then the longest segment prefix. A route has one action. It can proxy to a named pool, serve a confined file, redirect, or send a local status. Routes inherit host access policy and can explicitly override it. Unknown hosts and unmatched paths are rejected. Headers from clients cannot supply a verified user identity or client IP.
 
+TCP and QUIC use rustls with the same SNI certificate resolver. Reload checks the chain against its trust roots, verifies every configured DNS name, and checks that the private key matches. Each handshake checks the cached chain's validity interval. The Nix package disables server session resumption so reconnecting clients receive the current certificate. Pingora 0.9.1 creates its own TCP server configuration, so the package applies a small patch to the vendored rustls server defaults. Standalone Cargo builds use upstream defaults.
+
 Backend connections use a per-pool reuse key, verification name and trust roots. Streaming bodies retain backpressure. HTTP/1.1 upgrades require an enabled WebSocket route. Native access logs identify the configured host, route and response status; bearer credentials, callback query strings and request bodies do not belong in those records.
 
 ## Identity and keys

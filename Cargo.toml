@@ -5,8 +5,9 @@ edition = "2021"
 
 [dependencies]
 async-trait = "0.1"
-pingora = { version = "=0.9.1", features = ["proxy", "openssl"] }
-openssl = "0.10"
+pingora = { version = "=0.9.1", features = ["proxy", "rustls"] }
+rustls-native-certs = "0.8"
+x509-parser = "0.16"
 http = "1"
 bytes = "1"
 tokio = { version = "1", features = ["time", "net", "signal", "sync", "io-util", "fs"] }

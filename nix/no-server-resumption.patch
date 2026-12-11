@@ -1,0 +1,21 @@
+--- a/src/server/builder.rs
++++ b/src/server/builder.rs
+@@ -109,9 +109,6 @@
+             cert_resolver,
+             ignore_client_order: false,
+             max_fragment_size: None,
+-            #[cfg(feature = "std")]
+-            session_storage: handy::ServerSessionMemoryCache::new(256),
+-            #[cfg(not(feature = "std"))]
+             session_storage: Arc::new(handy::NoServerSessionStorage {}),
+             ticketer: Arc::new(handy::NeverProducesTickets {}),
+             alpn_protocols: Vec::new(),
+@@ -120,7 +117,7 @@
+             enable_secret_extraction: false,
+             max_early_data_size: 0,
+             send_half_rtt_data: false,
+-            send_tls13_tickets: 2,
++            send_tls13_tickets: 0,
+             max_tls13_tickets: 0,
+             #[cfg(feature = "tls12")]
+             require_ems,

@@ -4,7 +4,6 @@
   pkg-config,
   cmake,
   perl,
-  openssl,
   sqlite,
   zstd,
   gateCrane,
@@ -23,14 +22,24 @@ let
     inherit src;
     pname = "gate";
     version = "0.1.0";
-    cargoVendorDir = gateCrane.vendorCargoDeps { inherit src; };
+    cargoVendorDir = gateCrane.vendorCargoDeps {
+      inherit src;
+      # Pingora 0.9.1 builds its own ServerConfig and exposes no resumption setting.
+      overrideVendorCargoPackage =
+        p: drv:
+        if p.name == "rustls" then
+          drv.overrideAttrs (old: {
+            patches = (old.patches or [ ]) ++ [ ./no-server-resumption.patch ];
+          })
+        else
+          drv;
+    };
     nativeBuildInputs = [
       pkg-config
       cmake
       perl
     ];
     buildInputs = [
-      openssl
       sqlite
       zstd
     ];
