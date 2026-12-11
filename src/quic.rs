@@ -29,7 +29,6 @@ pub fn start(
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(tls::Resolver(cache, hosts)));
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    tls.send_tls13_tickets = 0;
     let cfg = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)?,
     ));

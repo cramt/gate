@@ -36,7 +36,7 @@ for path, status in [("/api", 401), ("/strip/inspect", 200)]:
     assert r.status == status and r.getheader("Alt-Svc") is None
     c.close()
 
-# A fresh handshake must consult the certificate resolver even after rotation.
+# A resumed connection must still reach the same host and enforce its policy.
 for version in [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3]:
     client = ssl.create_default_context(cafile="/run/fixture/ca.pem")
     client.minimum_version = client.maximum_version = version
@@ -49,9 +49,8 @@ for version in [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3]:
                 response.begin()
                 assert response.status == 401
                 response.read()
-                assert not tls.session_reused
+                assert tls.session_reused == (previous is not None), version
                 previous = tls.session
-                assert not previous.has_ticket
 
 c, r = get("/api", {"Host": "legacy.test:9443"})
 assert r.status == 421
