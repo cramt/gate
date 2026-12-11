@@ -40,6 +40,7 @@ def segment(obj):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, *args):
         pass
@@ -85,6 +86,8 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 ),
             )
+        elif self.server.server_port == 8100 and path.path == "/bulk":
+            self.answer(200, "x" * 131072, "application/octet-stream")
         elif self.server.server_port == 8100 and path.path == "/ws":
             accept = base64.b64encode(
                 hashlib.sha1(
@@ -233,6 +236,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if PORT == 9444:
+    ThreadingHTTPServer.request_queue_size = 128
     httpd = ThreadingHTTPServer(("127.0.0.1", 8100), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

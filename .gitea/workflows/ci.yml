@@ -25,6 +25,12 @@ jobs:
           nix --extra-experimental-features 'nix-command flakes' flake check \
             --no-update-lock-file --no-write-lock-file --cores 8 --max-jobs 3
 
+      - name: Measure Gate in a fresh NixOS VM
+        run: |
+          set -eu
+          export PATH="$PATH:/run/current-system/sw/bin"
+          bash tests/benchmark.sh
+
       - name: Publish the tested commit to GitHub
         env:
           MIRROR_KEY: ${{ secrets.GATE_MIRROR_KEY }}

@@ -73,6 +73,18 @@ let
     builtins.filter (o: (o.description or null) == null || o.description == "") options
   );
   invalid = [
+    { services.gate.listeners.edge.addresses = [ "0.0.0.0" ]; }
+    { services.gate.virtualHosts."render.test".serverAliases = [ "alias.test" ]; }
+    { services.gate.virtualHosts."render.test".listeners = [ "missing" ]; }
+    { services.gate.virtualHosts."render.test".tls.useACMEHost = "render.test"; }
+    { services.gate.virtualHosts."render.test".locations."/status".proxyTo = "first"; }
+    { services.gate.virtualHosts."render.test".locations."/missing".proxyTo = "unknown"; }
+    { services.gate.virtualHosts."render.test".locations."/bad//path".returnStatus = 204; }
+    { services.gate.virtualHosts."render.test".locations."/proxy".dropRequestHeaders = [ "Host" ]; }
+    { services.gate.upstreams.first.endpoints = [ { address = "localhost"; } ]; }
+    { services.gate.upstreams.first.tls.serverName = "upstream.test"; }
+    { services.gate.oidc.providers.external.scopes = [ "profile" ]; }
+    { services.gate.accessPolicies.native.requireAnyGroup = [ "staff" ]; }
     { services.gate.virtualHosts."render.test".locations."/proxy".access = "other"; }
     { services.gate.virtualHosts."render.test".locations."/empty".redirect.target = ""; }
     {
@@ -130,7 +142,11 @@ in
 assert lib.assertMsg (
   undocumented == [ ]
 ) "Missing Gate option descriptions for ${lib.concatStringsSep ", " undocumented}";
-assert builtins.all (extra: !(builtins.tryEval (sourceFor extra).drvPath).success) invalid;
+assert builtins.all (
+  extra:
+  lib.assertMsg (!(builtins.tryEval (sourceFor extra).drvPath).success)
+    "Gate accepted an invalid declaration: ${builtins.toJSON extra}"
+) invalid;
 assert !(builtins.tryEval (rust.string "line\nbreak")).success;
 assert builtins.getContext (rust.string (toString asset)) == builtins.getContext (toString asset);
 pkgs.runCommandCC "gate-render" { nativeBuildInputs = [ pkgs.rustc ]; } ''

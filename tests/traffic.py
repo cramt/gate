@@ -1,7 +1,17 @@
 """Exercise the host-facing transports and application contracts inside the VM."""
 
-import base64, hashlib, http.client, json, os, socket, ssl, subprocess, time
-
+import base64
+import hashlib
+import http.client
+import json
+import os
+import socket
+import ssl
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Barrier
 
 ctx = ssl.create_default_context(cafile="/run/fixture/ca.pem")
 
@@ -14,18 +24,35 @@ def get(path, headers=None, host="app.test"):
 
 
 # The same alias names different canonical hosts on two disjoint listeners.
-for port, canonical, advertisement in [
-    (9443, "legacy.test:9443", 'h3=":9443"; ma=86400'),
-    (9446, "alternate.test:9446", None),
-]:
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as tcp:
-        with ctx.wrap_socket(tcp, server_hostname="alias.test") as tls:
-            tls.sendall(f"GET /x HTTP/1.1\r\nHost: alias.test:{port}\r\nConnection: close\r\n\r\n".encode())
-            response = http.client.HTTPResponse(tls)
-            response.begin()
-            assert response.status == 308
-            assert response.getheader("Location") == f"https://{canonical}/x"
+def check_alias(port, canonical, advertisement):
+    with closing(
+        http.client.HTTPSConnection("alias.test", port, context=ctx, timeout=10)
+    ) as c:
+        c.connect()
+        ready.wait(timeout=10)
+        for i in range(16):
+            path = f"/x?q={i}%26y"
+            c.request("GET", path)
+            response = c.getresponse()
+            assert response.status == 308, (port, response.status)
+            assert response.getheader("Location") == f"https://{canonical}{path}"
             assert response.getheader("Alt-Svc") == advertisement
+            assert response.read() == b""
+
+
+# Keep both listeners busy in the same pool, reusing connections on each.
+ready = Barrier(4)
+with ThreadPoolExecutor(max_workers=4) as pool:
+    jobs = [
+        pool.submit(check_alias, *case)
+        for case in [
+            (9443, "legacy.test:9443", 'h3=":9443"; ma=86400'),
+            (9446, "alternate.test:9446", None),
+        ]
+        * 2
+    ]
+    for job in jobs:
+        job.result()
 
 # The canonical authority can use a different port than the TCP socket.
 # Exercise both a local reply and an upstream response on that listener.
@@ -42,15 +69,21 @@ for version in [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3]:
     client.minimum_version = client.maximum_version = version
     previous = None
     for _ in range(2):
-        with socket.create_connection(("app.test", 9443), timeout=5) as tcp:
-            with client.wrap_socket(tcp, server_hostname="app.test", session=previous) as tls:
-                tls.sendall(b"GET /api HTTP/1.1\r\nHost: app.test:9443\r\nConnection: close\r\n\r\n")
-                response = http.client.HTTPResponse(tls)
-                response.begin()
-                assert response.status == 401
-                response.read()
-                assert tls.session_reused == (previous is not None), version
-                previous = tls.session
+        with (
+            socket.create_connection(("app.test", 9443), timeout=5) as tcp,
+            client.wrap_socket(
+                tcp, server_hostname="app.test", session=previous
+            ) as tls,
+        ):
+            tls.sendall(
+                b"GET /api HTTP/1.1\r\nHost: app.test:9443\r\nConnection: close\r\n\r\n"
+            )
+            response = http.client.HTTPResponse(tls)
+            response.begin()
+            assert response.status == 401
+            response.read()
+            assert tls.session_reused == (previous is not None), version
+            previous = tls.session
 
 c, r = get("/api", {"Host": "legacy.test:9443"})
 assert r.status == 421
@@ -74,14 +107,41 @@ sig = (
     .decode()
     .rstrip("=")
 )
-c, r = get(
-    "/files/sample.txt?filename=report.pdf&expires=" + expires + "&md5=" + sig,
-    {"Range": "bytes=2-5"},
-)
+sample = f"/files/sample.txt?filename=report.pdf&expires={expires}&md5={sig}"
+c, r = get(sample, {"Range": "bytes=2-5"})
 assert (r.status, r.read()) == (206, b"cdef")
 assert r.getheader("Content-Disposition") == "attachment; filename*=UTF-8''report%2Epdf"
 assert "h3=" in r.getheader("Alt-Svc", "")
+etag = r.getheader("ETag")
+assert etag and r.getheader("Content-Range") == "bytes 2-5/10"
 c.close()
+for interval, expected, body, content_range in [
+    ("-3", 206, b"hij", "bytes 7-9/10"),
+    ("7-", 206, b"hij", "bytes 7-9/10"),
+    ("8-99", 206, b"ij", "bytes 8-9/10"),
+    ("10-", 416, b"", "bytes */10"),
+    ("5-3", 416, b"", "bytes */10"),
+]:
+    c, r = get(sample, {"Range": "bytes=" + interval})
+    assert (r.status, r.read(), r.getheader("Content-Range")) == (
+        expected,
+        body,
+        content_range,
+    ), interval
+    c.close()
+c, r = get(sample, {"If-None-Match": etag})
+assert (r.status, r.read(), r.getheader("ETag")) == (304, b"", etag)
+c.close()
+with closing(
+    http.client.HTTPSConnection("app.test", 9443, context=ctx, timeout=5)
+) as c:
+    c.request("HEAD", sample)
+    r = c.getresponse()
+    assert (r.status, r.getheader("Content-Length"), r.read()) == (200, "10", b"")
+    c.request("GET", sample)
+    r = c.getresponse()
+    assert (r.status, r.read()) == (200, b"abcdefghij")
+
 c, r = get("/files/sample.txt")
 assert r.status == 403
 c.close()
@@ -129,18 +189,29 @@ c.request("GET", "/hello?q=2")
 r = c.getresponse()
 assert (r.status, r.getheader("Location")) == (307, "https://app.test:9443/hello?q=2")
 c.close()
-data = b"body sent across QUIC" * 80
-reply = subprocess.check_output(
-    [
-        "curl",
-        "--http3-only",
-        "--cacert",
-        "/run/fixture/ca.pem",
-        "-fsS",
-        "--data-binary",
-        "@-",
-        "https://app.test:9443/echo",
-    ],
-    input=data,
-)
-assert reply == hashlib.sha256(data).hexdigest().encode(), reply
+# Exercise the same inclusive body limit through TCP and the QUIC bridge.
+for flag, version in [("--http1.1", "1.1"), ("--http2", "2"), ("--http3-only", "3")]:
+    for size in (0, 4095, 4096, 4097):
+        data = (bytes(range(256)) * 17)[:size]
+        reply = subprocess.check_output(
+            [
+                "curl",
+                flag,
+                "--cacert",
+                "/run/fixture/ca.pem",
+                "-sS",
+                "--max-time",
+                "10",
+                "--data-binary",
+                "@-",
+                "-w",
+                "\n%{http_version} %{response_code}",
+                "https://app.test:9443/echo",
+            ],
+            input=data,
+        )
+        body, result = reply.rsplit(b"\n", 1)
+        status = 200 if size <= 4096 else 413
+        assert result == f"{version} {status}".encode(), (flag, size, result)
+        if status == 200:
+            assert body == hashlib.sha256(data).hexdigest().encode(), (flag, size)

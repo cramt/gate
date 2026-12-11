@@ -27,6 +27,10 @@
         in
         {
           gate = pkgs.callPackage ./nix/package.nix { gateCrane = crane.mkLib pkgs; };
+          benchmark-driver = (import ./tests/benchmark.nix {
+            inherit pkgs;
+            module = self.nixosModules.gate;
+          }).driver;
           default = self.packages.${system}.gate;
         }
       );

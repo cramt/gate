@@ -1,10 +1,12 @@
 # Testing Gate
 
-Run the same checks as Gitea from the repository root on Linux with Nix flakes
-enabled and KVM available to the Nix builder.
+Run the same checks as Gitea from the repository root on Linux. Enable Nix
+flakes and make KVM available to the Nix builder and to the user running the
+benchmark.
 
 ```sh
 nix flake check --no-update-lock-file --no-write-lock-file -L
+bash tests/benchmark.sh > benchmark.json
 ```
 
 For a quicker iteration, build a single check, for example
@@ -13,14 +15,41 @@ For a quicker iteration, build a single check, for example
 | Check | What it exercises |
 | --- | --- |
 | `gate` | Release build and Rust unit tests, including radix tree comparisons against a linear matcher, session persistence and upstream selection |
-| `render` | Nix option descriptions, invalid declarations, generated Rust values and typed references |
+| `render` | Nix option descriptions, invalid listener, TLS, route, upstream and OIDC declarations, generated Rust values and typed references |
 | `service` | Shared workers, listener isolation, shutdown and bind failure recovery, routing, network restrictions and upstream forwarding |
-| `login` | Browser login, policy enforcement, restart, TLS resumption, streaming and HTTP/3 |
+| `login` | Browser login, policy enforcement, restart, TLS resumption, concurrent aliases, file ranges and caching, streaming and upload limits over HTTP/1.1, HTTP/2 and HTTP/3 |
 | `dns01` | Wildcard issuance, renewal with an open connection and recovery from an invalid replacement |
 
 The VM tests use local fixtures. No production certificates, DNS credentials or
 identity provider accounts are needed. Nix can reuse successful check outputs
 when their inputs are unchanged.
+
+## Reading the benchmark
+
+After the correctness checks, Gitea builds the NixOS test driver and runs it
+directly. Each run boots a fresh four-vCPU guest, even on a Nix cache hit.
+The JSON in the workflow log contains all three rounds and their medians.
+To reproduce it, run the benchmark command above on its own.
+
+| HTTP/2 workload | Requests per round | What it measures |
+| --- | ---: | --- |
+| `local` | 40,000 | TLS, routing and a local 204 on the secondary listener |
+| `proxy` | 2,000 | TLS, prefix stripping and a 128 KiB response from the local HTTP/1.1 backend |
+
+Each workload starts with a 10% warm-up. Two h2load threads use eight
+connections with up to four streams each. Access logging is disabled.
+Throughput includes client startup and connection setup. The p50, p95 and p99
+latencies come from individual request times. Gate CPU time per request and
+average cores used come from the service cgroup. Peak cgroup memory covers
+the entire run, including startup. RSS measures the Gate process before load,
+after each round and after two seconds of idle time.
+
+The client, backend and Gate share the guest. Compare several runs on the
+same runner, especially for tail latency. These short runs cannot establish
+long-term memory growth or production capacity. CI blocks publication if the
+guest fails, Gate restarts during measurement, or protocol, request counts,
+statuses or aggregate body sizes differ from expectations. Timing and memory
+values are reported without thresholds.
 
 ## Publishing
 
