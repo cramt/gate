@@ -26,7 +26,37 @@ pub struct Gateway {
     listener: &'static Listener,
     hosts: Arc<ListenerHosts>,
     auth: Option<Arc<Auth>>,
-    counters: Vec<AtomicUsize>,
+    balancers: Vec<Balancer>,
+}
+
+enum Balancer {
+    Single(&'static Endpoint),
+    RoundRobin {
+        endpoints: &'static [Endpoint],
+        next: AtomicUsize,
+    },
+}
+
+impl Balancer {
+    fn new(endpoints: &'static [Endpoint]) -> Self {
+        match endpoints {
+            [] => unreachable!("upstream pools must have at least one endpoint"),
+            [only] => Self::Single(only),
+            _ => Self::RoundRobin {
+                endpoints,
+                next: AtomicUsize::new(0),
+            },
+        }
+    }
+
+    fn select(&self) -> &'static Endpoint {
+        match self {
+            Self::Single(only) => only,
+            Self::RoundRobin { endpoints, next } => {
+                &endpoints[next.fetch_add(1, Ordering::Relaxed) % endpoints.len()]
+            }
+        }
+    }
 }
 #[derive(Default)]
 pub struct Context {
@@ -138,7 +168,11 @@ impl Gateway {
             hosts,
             auth,
             bridge,
-            counters: SITE.pools.iter().map(|_| AtomicUsize::new(0)).collect(),
+            balancers: SITE
+                .pools
+                .iter()
+                .map(|p| Balancer::new(p.endpoints))
+                .collect(),
         }
     }
     async fn login(&self, s: &mut Session, h: &Host, p: &Provider, target: String) -> Result<bool> {
@@ -602,10 +636,9 @@ impl ProxyHttp for Gateway {
     async fn upstream_peer(&self, _: &mut Session, ctx: &mut Context) -> Result<Box<HttpPeer>> {
         let index = ctx.pool_index.ok_or_else(invalid)?;
         let u = &SITE.pools[index];
-        let endpoint = ctx.endpoint.get_or_insert_with(|| {
-            let index = self.counters[index].fetch_add(1, Ordering::Relaxed) % u.endpoints.len();
-            &u.endpoints[index]
-        });
+        let endpoint = ctx
+            .endpoint
+            .get_or_insert_with(|| self.balancers[index].select());
         let mut peer = match *endpoint {
             Endpoint::Unix(path) => HttpPeer::new_uds(path, false, String::new())?,
             Endpoint::Tcp(host, port) => {
@@ -852,5 +885,40 @@ impl ProxyHttp for Gateway {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_endpoint_needs_no_counter() {
+        let pool = Balancer::new(&[Endpoint::Unix("/run/example.sock")]);
+        assert!(matches!(pool, Balancer::Single(_)));
+        assert!(matches!(pool.select(), Endpoint::Unix("/run/example.sock")));
+    }
+
+    #[test]
+    fn workers_share_round_robin_order() {
+        let pool = Balancer::new(&[Endpoint::Tcp("a", 80), Endpoint::Tcp("b", 80)]);
+        assert!(matches!(pool.select(), Endpoint::Tcp("a", 80)));
+        assert!(matches!(pool.select(), Endpoint::Tcp("b", 80)));
+        let first = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..101)
+                            .filter(|_| matches!(pool.select(), Endpoint::Tcp("a", 80)))
+                            .count()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(first, 202);
     }
 }
