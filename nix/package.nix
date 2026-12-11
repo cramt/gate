@@ -4,7 +4,6 @@
   pkg-config,
   cmake,
   perl,
-  sqlite,
   zstd,
   gateCrane,
   site ? null,
@@ -40,7 +39,6 @@ let
       perl
     ];
     buildInputs = [
-      sqlite
       zstd
     ];
     strictDeps = true;

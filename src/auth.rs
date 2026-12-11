@@ -6,7 +6,7 @@ use openidconnect::{
     Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
 };
 use rand::{rngs::OsRng, RngCore};
-use rusqlite::{params, Connection, OptionalExtension};
+mod store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,6 +16,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use store::Store;
 use tokio::sync::Mutex;
 
 pub const SID: &str = "__Host-gate-session";
@@ -78,7 +79,7 @@ struct Pending {
     code: Option<String>,
 }
 pub struct Auth {
-    db: PathBuf,
+    db: Arc<Store>,
     http: reqwest::Client,
     secrets: HashMap<Text, ClientSecret>,
     metadata: Mutex<HashMap<Text, (Instant, CoreProviderMetadata)>>,
@@ -90,10 +91,8 @@ impl Auth {
         }
         let db =
             PathBuf::from(std::env::var_os("STATE_DIRECTORY").context("STATE_DIRECTORY required")?)
-                .join("sessions.sqlite");
-        Connection::open(&db)?.execute_batch("PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS state(id TEXT PRIMARY KEY, site TEXT NOT NULL, kind INTEGER NOT NULL, data TEXT NOT NULL, expires INTEGER NOT NULL, seen INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS expiration ON state(expires);")?;
+                .join("sessions.redb");
+        let db = Store::open(&db)?;
         let dir = PathBuf::from(
             std::env::var_os("CREDENTIALS_DIRECTORY").context("credentials directory missing")?,
         );
@@ -115,17 +114,12 @@ impl Auth {
             metadata: Default::default(),
         })))
     }
-    async fn sql<T: Send + 'static>(
+    async fn storage<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        f: impl FnOnce(&Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let p = self.db.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut db = Connection::open(p)?;
-            db.busy_timeout(Duration::from_secs(3))?;
-            f(&mut db)
-        })
-        .await?
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || f(&db)).await?
     }
     async fn metadata(&self, p: &Provider) -> Result<CoreProviderMetadata> {
         let mut cache = self.metadata.lock().await;
@@ -145,37 +139,6 @@ impl Auth {
         );
         cache.insert(p.name, (Instant::now(), m.clone()));
         Ok(m)
-    }
-    async fn put(
-        &self,
-        id: String,
-        site: String,
-        kind: i32,
-        data: String,
-        expires: i64,
-    ) -> Result<()> {
-        self.sql(move |db| {
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM state WHERE expires<=?1 OR (kind=1 AND seen<=?2)",
-                params![now(), now() - 1800],
-            )?;
-            if kind == 0 {
-                ensure!(
-                    tx.query_row("SELECT COUNT(*) FROM state WHERE kind IN (0,2)", [], |r| {
-                        r.get::<_, i64>(0)
-                    })? < 4096,
-                    "login transaction limit"
-                )
-            }
-            tx.execute(
-                "INSERT INTO state VALUES (?1,?2,?3,?4,?5,?6)",
-                params![hash(&id), site, kind, data, expires, now()],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await
     }
     pub async fn start(
         &self,
@@ -217,14 +180,9 @@ impl Auth {
             code: None,
             target,
         };
-        self.put(
-            state.secret().clone(),
-            binding(h, p),
-            0,
-            serde_json::to_string(&data)?,
-            now() + 300,
-        )
-        .await?;
+        let site = binding(h, p);
+        self.storage(move |db| db.start(state.secret().clone(), site, data))
+            .await?;
         Ok((url.into(), cookie(BROWSER, &browser, 300)))
     }
     // Keep the authorization code server-side across the return to the application's origin.
@@ -234,30 +192,7 @@ impl Auth {
         state: String,
         code: String,
     ) -> Result<String> {
-        self.sql(move |db| {
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let id = hash(&state);
-            let (site, data): (String, String) = tx.query_row(
-                "SELECT site,data FROM state WHERE id=?1 AND kind=0 AND expires>?2",
-                params![id, now()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let host = SITE
-                .hosts
-                .iter()
-                .find(|h| binding(h, p) == site)
-                .context("unknown login origin")?;
-            let mut pending: Pending = serde_json::from_str(&data)?;
-            pending.code = Some(code);
-            let ticket = random();
-            tx.execute(
-                "UPDATE state SET id=?2,kind=2,data=?3 WHERE id=?1",
-                params![id, hash(&ticket), serde_json::to_string(&pending)?],
-            )?;
-            tx.commit()?;
-            Ok(format!("{}{CALLBACK}?ticket={ticket}", host.origin))
-        })
-        .await
+        self.storage(move |db| db.handoff(p, &state, code)).await
     }
     pub async fn callback(
         &self,
@@ -268,23 +203,10 @@ impl Auth {
         browser: &str,
     ) -> Result<(String, String)> {
         let site = binding(h, p);
-        let id = hash(&state);
-        let kind = if p.callback_origin.is_empty() { 0 } else { 2 };
-        let browser_hash = hash(browser);
+        let shared = !p.callback_origin.is_empty();
+        let browser = browser.to_owned();
         let tx = self
-            .sql(move |db| {
-                let txn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let data: String = txn.query_row(
-                    "SELECT data FROM state WHERE id=?1 AND site=?2 AND kind=?3 AND expires>?4",
-                    params![id, site, kind, now()],
-                    |r| r.get(0),
-                )?;
-                let pending: Pending = serde_json::from_str(&data)?;
-                ensure!(pending.browser == browser_hash, "invalid browser");
-                txn.execute("DELETE FROM state WHERE id=?1", [id])?;
-                txn.commit()?;
-                Ok(pending)
-            })
+            .storage(move |db| db.consume(&state, &site, &browser, shared))
             .await?;
         let code = direct_code
             .or(tx.code)
@@ -338,14 +260,10 @@ impl Auth {
         let sid = random();
         let exp = claims.expiration().timestamp().min(now() + 8 * 3600);
         ensure!(exp > now(), "expired");
-        self.put(
-            sid.clone(),
-            binding(h, p),
-            1,
-            serde_json::to_string(&identity)?,
-            exp,
-        )
-        .await?;
+        let site = binding(h, p);
+        let session = sid.clone();
+        self.storage(move |db| db.create_session(&session, &site, &identity, exp))
+            .await?;
         Ok((tx.target, cookie(SID, &sid, exp - now())))
     }
     pub async fn identity(
@@ -355,26 +273,15 @@ impl Auth {
         sid: Option<&str>,
     ) -> Result<Option<Identity>> {
         let Some(s) = sid else { return Ok(None) };
-        let id = hash(s);
+        let id = s.to_owned();
         let site = binding(h, p);
-        self.sql(move |db| {
-            let v: Option<String> = db.query_row(
-                "UPDATE state SET seen=?3 WHERE id=?1 AND site=?2 AND kind=1 AND expires>?3 AND seen>?4 RETURNING data",
-                params![id, site, now(), now() - 1800],
-                |r| r.get(0),
-            ).optional()?;
-            Ok(v.map(|s| serde_json::from_str(&s)).transpose()?)
-        }).await
+        self.storage(move |db| db.identity(&id, &site)).await
     }
     pub async fn logout(&self, sid: &str, identity: &Identity, csrf: &str) -> Result<()> {
         if csrf != identity.csrf {
             bail!("invalid csrf token")
         }
-        let id = hash(sid);
-        self.sql(move |db| {
-            db.execute("DELETE FROM state WHERE id=? AND kind=1", [id])?;
-            Ok(())
-        })
-        .await
+        let session = sid.to_owned();
+        self.storage(move |db| db.logout(&session)).await
     }
 }
