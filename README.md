@@ -3,8 +3,7 @@
 Gate is a [Pingora](https://github.com/cloudflare/pingora) reverse proxy for NixOS
 with native OpenID Connect (OIDC). It can take the place of the nginx or httpd
 reverse proxy in a NixOS configuration. Declare your listeners, upstreams and
-virtual hosts under `services.gate`. Existing nginx and httpd directives need
-to be translated to Gate options.
+virtual hosts under `services.gate`.
 
 Nix generates Rust routing tables, compiles a site-specific binary and runs it
 as a systemd service. Routes and access policies ship in the binary. Certificates
