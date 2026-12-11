@@ -37,7 +37,7 @@ pub struct Context {
     target: String,
     user: Option<Identity>,
     auth_cookies: Vec<http::HeaderValue>,
-    legacy: bool,
+    legacy: Option<&'static Policy>,
     body: u64,
     protected: bool,
     ws: bool,
@@ -184,12 +184,19 @@ impl Gateway {
         match (req.method.as_str(), path) {
             ("GET", "/_gate/oidc/start") => self.login(s, h, p, "/".into()).await,
             ("GET", auth::CALLBACK) => {
-                let (Some(state), Some(code), Some(b)) = (
-                    param(q, "state"),
-                    param(q, "code"),
-                    one_cookie(&req.headers, auth::BROWSER),
-                ) else {
+                let Some(b) = one_cookie(&req.headers, auth::BROWSER) else {
                     return reply(s, 400, &[], "").await;
+                };
+                let (state, code) = if p.callback_origin.is_empty() {
+                    let (Some(state), Some(code)) = (param(q, "state"), param(q, "code")) else {
+                        return reply(s, 400, &[], "").await;
+                    };
+                    (state, Some(code))
+                } else {
+                    let Some(ticket) = param(q, "ticket") else {
+                        return reply(s, 400, &[], "").await;
+                    };
+                    (ticket, None)
                 };
                 match a.callback(h, p, state, code, &b).await {
                     Ok((url, cookie)) => {
@@ -346,6 +353,25 @@ impl ProxyHttp for Gateway {
                 reply(s, 403, &[], "").await
             };
         }
+        if let Some(p) = SITE
+            .providers
+            .iter()
+            .find(|p| p.callback_origin == h.origin && p.callback_path == path)
+        {
+            if req.method != "GET" {
+                return reply(s, 405, &[("allow", "GET")], "").await;
+            }
+            let q = req.uri.query().unwrap_or("");
+            let (Some(state), Some(code), Some(auth)) =
+                (param(q, "state"), param(q, "code"), self.auth.as_ref())
+            else {
+                return reply(s, 400, &[], "").await;
+            };
+            return match auth.handoff(p, state, code).await {
+                Ok(target) => reply(s, 303, &[("location", &target)], "").await,
+                Err(_) => reply(s, 401, &[], "").await,
+            };
+        }
         if path == "/_gate" || path.starts_with("/_gate/") {
             let provider = h
                 .routes
@@ -467,7 +493,7 @@ impl ProxyHttp for Gateway {
                     })
                     .cloned()
                     .collect();
-                ctx.legacy = policy.legacy;
+                ctx.legacy = policy.legacy.then_some(policy);
                 if policy.identity || policy.legacy {
                     let user = answer
                         .headers()
@@ -534,7 +560,7 @@ impl ProxyHttp for Gateway {
                 {
                     return reply(s, 403, &[], "").await;
                 }
-                ctx.legacy = policy.legacy;
+                ctx.legacy = policy.legacy.then_some(policy);
                 if policy.identity || policy.legacy {
                     ctx.user = Some(me)
                 }
@@ -740,16 +766,23 @@ impl ProxyHttp for Gateway {
             req.insert_header("x-gate-subject", user.subject.as_str())?;
             req.insert_header("x-gate-issuer", user.issuer.as_str())?
         }
-        if ctx.legacy {
-            if let Some(me) = &ctx.user {
-                if let Some(v) = &me.email {
-                    req.insert_header("x-email", v.as_str())?;
-                    req.insert_header("x-forwarded-email", v.as_str())?
-                }
-                let user = me.username.as_deref().unwrap_or(&me.subject);
-                req.insert_header("x-user", user)?;
-                req.insert_header("x-forwarded-user", user)?;
+        if let (Some(policy), Some(me)) = (ctx.legacy, &ctx.user) {
+            let email = if policy.email_from_username {
+                &me.username
+            } else {
+                &me.email
+            };
+            if let Some(v) = email {
+                req.insert_header("x-email", v.as_str())?;
+                req.insert_header("x-forwarded-email", v.as_str())?;
             }
+            let user = if policy.user_from_subject {
+                &me.subject
+            } else {
+                me.username.as_deref().unwrap_or(&me.subject)
+            };
+            req.insert_header("x-user", user)?;
+            req.insert_header("x-forwarded-user", user)?;
         }
         if ctx.ws {
             req.insert_header("connection", "upgrade")?;

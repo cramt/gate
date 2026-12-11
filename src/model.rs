@@ -82,6 +82,9 @@ pub struct Provider {
     pub credential: Text,
     pub scopes: &'static [Text],
     pub groups_claim: Text,
+    pub signing_algorithm: Text,
+    pub callback_origin: Text,
+    pub callback_path: Text,
 }
 #[derive(Debug)]
 pub struct Policy {
@@ -92,6 +95,8 @@ pub struct Policy {
     pub socket: Text,
     pub login: Text,
     pub legacy: bool,
+    pub user_from_subject: bool,
+    pub email_from_username: bool,
     pub identity: bool,
 }
 pub struct Site {

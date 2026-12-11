@@ -252,12 +252,27 @@ let
       (rule (
         ident n && lib.hasPrefix "https://" p.issuer && builtins.elem "openid" p.scopes
       ) "oidc.providers.${n} requires HTTPS issuer and openid scope")
+      (rule (
+        p.sharedCallback == null
+        || (
+          lib.hasPrefix "https://" (cfg.virtualHosts.${p.sharedCallback.host}.publicOrigin or "")
+          && builtins.match "(/[a-zA-Z0-9_-]+)+" p.sharedCallback.path != null
+          && !(lib.hasPrefix "/_gate/" (p.sharedCallback.path + "/"))
+          && builtins.all (
+            other: other == n || cfg.oidc.providers.${other}.sharedCallback != p.sharedCallback
+          ) (builtins.attrNames cfg.oidc.providers)
+        )
+      ) "oidc.providers.${n}.sharedCallback requires a unique path on a configured HTTPS virtual host")
     ]
   )
   ++ mapRules cfg.accessPolicies (
     n: p: [
       (rule (
         n != "public"
+        && (
+          (p.legacyUserClaim == "preferred_username" && p.legacyEmailClaim == "email")
+          || (p.legacyIdentityHeaders && p.forwardAuth == null)
+        )
         && (
           if p.forwardAuth != null then
             p.provider == ""
@@ -370,6 +385,14 @@ in
       clientSecretFile = req privatePath;
       scopes = opt (types.listOf types.str) [ "openid" ];
       groupsClaim = text;
+      signingAlgorithm = opt (types.enum [
+        "RS256"
+        "ES256"
+      ]) "RS256";
+      sharedCallback = opt (types.nullOr (sub {
+        host = req types.str;
+        path = req types.str;
+      })) null;
     };
     accessPolicies = collection {
       provider = text;
@@ -381,6 +404,14 @@ in
       requireAnyGroup = list;
       passIdentity = flag;
       legacyIdentityHeaders = flag;
+      legacyUserClaim = opt (types.enum [
+        "sub"
+        "preferred_username"
+      ]) "preferred_username";
+      legacyEmailClaim = opt (types.enum [
+        "email"
+        "preferred_username"
+      ]) "email";
     };
   };
   config = mkIf cfg.enable {

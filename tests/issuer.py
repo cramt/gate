@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import os
 import secrets
 import ssl
 import threading
@@ -11,12 +12,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import ec, padding, utils
 
-ISS = "https://id.test:9444"
-CALLBACK = "https://app.test:9443/_gate/oidc/callback"
+ISS = os.environ.get("ISSUER", "https://id.test:9444")
+CLIENT = os.environ.get("CLIENT_ID", "gate")
+ALG = os.environ.get("SIGNING_ALGORITHM", "RS256")
+PORT = int(os.environ.get("ISSUER_PORT", "9444"))
+CALLBACK = os.environ.get("CALLBACK_URI", "https://app.test:9443/_gate/oidc/callback")
 root = Path("/run/fixture")
 key = serialization.load_pem_private_key((root / "server.key").read_bytes(), None)
+if ALG == "ES256":
+    key = ec.generate_private_key(ec.SECP256R1())
 transactions = {}
 
 
@@ -71,6 +77,7 @@ class Handler(BaseHTTPRequestHandler):
                     dict(
                         path=self.path,
                         user=self.headers.get("X-User"),
+                        email=self.headers.get("X-Email"),
                         authorization=self.headers.get("Authorization"),
                         peer=self.headers.get("X-Forwarded-For"),
                         cookie=self.headers.get("Cookie"),
@@ -109,7 +116,7 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(
                 200, self.headers.get("X-Gate-Subject", "anonymous"), "text/plain"
             )
-        elif path.path == "/.well-known/openid-configuration":
+        elif path.path == urlparse(ISS).path + "/.well-known/openid-configuration":
             self.answer(
                 200,
                 json.dumps(
@@ -120,31 +127,28 @@ class Handler(BaseHTTPRequestHandler):
                         jwks_uri=ISS + "/keys",
                         response_types_supported=["code"],
                         subject_types_supported=["public"],
-                        id_token_signing_alg_values_supported=["RS256"],
+                        id_token_signing_alg_values_supported=[ALG],
                     )
                 ),
             )
-        elif path.path == "/keys":
+        elif path.path == urlparse(ISS).path + "/keys":
             nums = key.public_key().public_numbers()
+            if ALG == "ES256":
+                public = dict(
+                    kty="EC",
+                    crv="P-256",
+                    x=enc(nums.x.to_bytes(32, "big")),
+                    y=enc(nums.y.to_bytes(32, "big")),
+                )
+            else:
+                public = dict(kty="RSA", n=integer(nums.n), e=integer(nums.e))
             self.answer(
                 200,
-                json.dumps(
-                    {
-                        "keys": [
-                            dict(
-                                kty="RSA",
-                                kid="test",
-                                use="sig",
-                                alg="RS256",
-                                n=integer(nums.n),
-                                e=integer(nums.e),
-                            )
-                        ]
-                    }
-                ),
+                json.dumps({"keys": [dict(public, kid="test", use="sig", alg=ALG)]}),
             )
         elif (
-            path.path == "/authorize"
+            path.path == urlparse(ISS).path + "/authorize"
+            and q.get("client_id") == [CLIENT]
             and q.get("redirect_uri") == [CALLBACK]
             and q.get("code_challenge_method") == ["S256"]
         ):
@@ -186,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
         if (
             not tx
             or self.headers.get("Authorization")
-            != "Basic " + base64.b64encode(b"gate:fixture-pass").decode()
+            != "Basic " + base64.b64encode(f"{CLIENT}:fixture-pass".encode()).decode()
             or enc(hashlib.sha256(q["code_verifier"][0].encode()).digest())
             != tx["code_challenge"][0]
             or q.get("redirect_uri") != [CALLBACK]
@@ -197,16 +201,24 @@ class Handler(BaseHTTPRequestHandler):
         payload = dict(
             iss=ISS,
             sub="verified-operator",
-            aud="gate",
+            aud=CLIENT,
+            preferred_username="fixture-user",
+            email="fixture@example.test",
+            email_verified=True,
             iat=now,
             exp=now + 600,
             nonce=tx["nonce"][0],
             groups=["operators"],
         )
-        msg = segment(dict(alg="RS256", kid="test")) + "." + segment(payload)
-        token = (
-            msg + "." + enc(key.sign(msg.encode(), padding.PKCS1v15(), hashes.SHA256()))
-        )
+        msg = segment(dict(alg=ALG, kid="test")) + "." + segment(payload)
+        if ALG == "ES256":
+            r, s = utils.decode_dss_signature(
+                key.sign(msg.encode(), ec.ECDSA(hashes.SHA256()))
+            )
+            signature = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+        else:
+            signature = key.sign(msg.encode(), padding.PKCS1v15(), hashes.SHA256())
+        token = msg + "." + enc(signature)
         self.answer(
             200,
             json.dumps(
@@ -215,10 +227,11 @@ class Handler(BaseHTTPRequestHandler):
         )
 
 
-httpd = ThreadingHTTPServer(("127.0.0.1", 8100), Handler)
-threading.Thread(target=httpd.serve_forever, daemon=True).start()
+if PORT == 9444:
+    httpd = ThreadingHTTPServer(("127.0.0.1", 8100), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(root / "server.pem", root / "server.key")
-server = ThreadingHTTPServer(("127.0.0.1", 9444), Handler)
+server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
 server.socket = tls.wrap_socket(server.socket, server_side=True)
 server.serve_forever()

@@ -11,6 +11,8 @@ pkgs.testers.runNixOSTest {
     networking.hosts."127.0.0.1" = [
       "app.test"
       "id.test"
+      "central.test"
+      "shared.test"
       "legacy.test"
     ];
     systemd.services.fixture = {
@@ -22,7 +24,7 @@ pkgs.testers.runNixOSTest {
         if [ ! -e server.pem ]; then
           openssl req -x509 -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -newkey rsa:2048 -nodes -subj /CN=Gate-Test-CA -days 2 -keyout ca.key -out ca.pem
           openssl req -new -newkey rsa:2048 -nodes -subj /CN=app.test -keyout server.key -out leaf.csr
-          echo 'subjectAltName=DNS:app.test,DNS:id.test,DNS:legacy.test' >ext
+          echo 'subjectAltName=DNS:app.test,DNS:id.test,DNS:legacy.test,DNS:central.test,DNS:shared.test' >ext
           openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile ext -out server.pem
           printf fixture-pass >client-secret
           printf 'set $secure_link_secret "fixture-signing-key";' >signed
@@ -34,6 +36,18 @@ pkgs.testers.runNixOSTest {
       serviceConfig.ExecStart = "${
         pkgs.python3.withPackages (p: [ p.cryptography ])
       }/bin/python ${./issuer.py}";
+    };
+    systemd.services.shared-issuer = {
+      after = [ "fixture.service" ];
+      requires = [ "fixture.service" ];
+      wantedBy = [ "multi-user.target" ];
+      environment = {
+        ISSUER = "https://id.test:9445/oauth2/openid/gate";
+        CALLBACK_URI = "https://central.test:9443/oauth2/callback";
+        SIGNING_ALGORITHM = "ES256";
+        ISSUER_PORT = "9445";
+      };
+      serviceConfig.ExecStart = "${pkgs.python3.withPackages (p: [ p.cryptography ])}/bin/python ${./issuer.py}";
     };
     systemd.services.gate = {
       after = [ "fixture.service" ];
@@ -54,6 +68,33 @@ pkgs.testers.runNixOSTest {
         clientId = "gate";
         clientSecretFile = "/run/fixture/client-secret";
         groupsClaim = "groups";
+      };
+      oidc.providers.shared = {
+        issuer = "https://id.test:9445/oauth2/openid/gate";
+        clientId = "gate";
+        clientSecretFile = "/run/fixture/client-secret";
+        signingAlgorithm = "ES256";
+        sharedCallback = { host = "central.test"; path = "/oauth2/callback"; };
+      };
+      accessPolicies.shared = {
+        provider = "shared";
+        legacyIdentityHeaders = true;
+        legacyUserClaim = "sub";
+        legacyEmailClaim = "preferred_username";
+      };
+      virtualHosts."central.test" = {
+        access = "public";
+        publicOrigin = "https://central.test:9443";
+        listeners = [ "edge" ];
+        tls.files = { fullchainFile = "/run/fixture/server.pem"; keyFile = "/run/fixture/server.key"; };
+        locations."/".returnStatus = 404;
+      };
+      virtualHosts."shared.test" = {
+        access = "shared";
+        publicOrigin = "https://shared.test:9443";
+        listeners = [ "edge" ];
+        tls.files = { fullchainFile = "/run/fixture/server.pem"; keyFile = "/run/fixture/server.key"; };
+        locations."/".proxyTo = "app";
       };
       accessPolicies.staff = {
         provider = "demo";
@@ -155,10 +196,34 @@ pkgs.testers.runNixOSTest {
     assert status("/api") == "401"
     assert edge.succeed(c + " -L -H 'Accept: text/html' " + base + "/work?q=1") == "verified-operator"
     assert status("/admin") == "403"
+    edge.wait_for_open_port(9445)
+    # Step through the shared callback and verify the ticket's host, browser and single-use binding.
+    import shlex
+    def location(url):
+        return edge.succeed(c + " -H 'Accept: text/html' -o /dev/null -w '%{redirect_url}' " + shlex.quote(url)).strip()
+    shared = "https://shared.test:9443"
+    original = shared + "/work?q=one%26two"
+    authorize = location(original)
+    central = location(authorize)
+    assert central.startswith("https://central.test:9443/oauth2/callback?"), central
+    ticket = location(central)
+    assert ticket.startswith(shared + "/_gate/oidc/callback?ticket=") and "&" not in ticket, ticket
+    def code(url, extra=""):
+        return edge.succeed("curl -sS --cacert /run/fixture/ca.pem -o /dev/null -w '%{http_code}' " + extra + " " + shlex.quote(url))
+    assert code(central) == "401"
+    assert code(ticket, "-b __Host-gate-browser=other") == "401"
+    assert location(ticket) == original
+    assert code(ticket, "-b /tmp/jar") == "401"
+    assert edge.succeed(c + shlex.quote(original)) == "verified-operator"
+    import json
+    identity = json.loads(edge.succeed(c + shared + "/inspect"))
+    assert (identity["user"], identity["email"]) == ("verified-operator", "fixture-user")
     # Pin only the test leaf for the browser's local fixture PKI.
     pin = edge.succeed("openssl x509 -in /run/fixture/server.pem -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | base64 -w0").strip()
     page = edge.succeed("chromium --headless --no-sandbox --disable-gpu --disable-dev-shm-usage --no-first-run --disable-background-networking --user-data-dir=/tmp/gate-browser --ignore-certificate-errors-spki-list=" + pin + " --dump-dom " + base + "/ 2>/tmp/browser.log", timeout=90)
     assert "verified-operator" in page, page
+    shared_page = edge.succeed("chromium --headless --no-sandbox --disable-gpu --disable-dev-shm-usage --no-first-run --disable-background-networking --user-data-dir=/tmp/gate-browser --ignore-certificate-errors-spki-list=" + pin + " --dump-dom " + shared + "/ 2>/tmp/shared-browser.log", timeout=90)
+    assert "verified-operator" in shared_page, shared_page
     edge.succeed("systemctl restart gate")
     edge.wait_for_open_port(9443)
     assert edge.succeed(c + base + "/api") == "verified-operator"

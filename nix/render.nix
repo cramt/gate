@@ -134,6 +134,11 @@ let
       credential = quote ("oidc-" + name);
       scopes = strings p.scopes;
       groups_claim = quote p.groupsClaim;
+      signing_algorithm = quote p.signingAlgorithm;
+      callback_origin = quote (
+        if p.sharedCallback == null then "" else cfg.virtualHosts.${p.sharedCallback.host}.publicOrigin
+      );
+      callback_path = quote (if p.sharedCallback == null then "" else p.sharedCallback.path);
     };
   policy =
     name: p:
@@ -143,6 +148,8 @@ let
       groups = strings p.requireAnyGroup;
       identity = boolToString p.passIdentity;
       legacy = boolToString p.legacyIdentityHeaders;
+      user_from_subject = boolToString (p.legacyUserClaim == "sub");
+      email_from_username = boolToString (p.legacyEmailClaim == "preferred_username");
       check = quote (if p.forwardAuth == null then "" else p.forwardAuth.checkUrl);
       socket = optionalString (if p.forwardAuth == null then null else p.forwardAuth.unixSocket);
       login = quote (if p.forwardAuth == null then "" else p.forwardAuth.loginPath);

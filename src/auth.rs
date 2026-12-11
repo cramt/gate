@@ -39,10 +39,25 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 fn binding(h: &Host, p: &Provider) -> String {
-    hash(&format!(
+    let legacy = format!(
         "{}\n{}\n{}\n{}\n{:?}",
         h.origin, p.issuer, p.client, p.groups_claim, p.scopes
-    ))
+    );
+    if p.signing_algorithm == "RS256" && p.callback_origin.is_empty() {
+        hash(&legacy)
+    } else {
+        hash(&format!(
+            "{legacy}\n{}\n{}{}",
+            p.signing_algorithm, p.callback_origin, p.callback_path
+        ))
+    }
+}
+fn redirect_uri(h: &Host, p: &Provider) -> Result<RedirectUrl> {
+    Ok(RedirectUrl::new(if p.callback_origin.is_empty() {
+        format!("{}{CALLBACK}", h.origin)
+    } else {
+        format!("{}{}", p.callback_origin, p.callback_path)
+    })?)
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Identity {
@@ -59,6 +74,8 @@ struct Pending {
     verifier: String,
     target: String,
     browser: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
 }
 pub struct Auth {
     db: PathBuf,
@@ -145,9 +162,9 @@ impl Auth {
             )?;
             if kind == 0 {
                 ensure!(
-                    tx.query_row("SELECT COUNT(*) FROM state WHERE kind=0", [], |r| r
-                        .get::<_, i64>(0))?
-                        < 4096,
+                    tx.query_row("SELECT COUNT(*) FROM state WHERE kind IN (0,2)", [], |r| {
+                        r.get::<_, i64>(0)
+                    })? < 4096,
                     "login transaction limit"
                 )
             }
@@ -176,7 +193,7 @@ impl Auth {
             ClientId::new(p.client.into()),
             self.secrets.get(p.name).cloned(),
         )
-        .set_redirect_uri(RedirectUrl::new(format!("{}{CALLBACK}", h.origin))?);
+        .set_redirect_uri(redirect_uri(h, p)?);
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let mut request = client
             .authorize_url(
@@ -197,6 +214,7 @@ impl Auth {
             nonce: nonce.secret().clone(),
             verifier: verifier.secret().clone(),
             browser: hash(&browser),
+            code: None,
             target,
         };
         self.put(
@@ -209,31 +227,74 @@ impl Auth {
         .await?;
         Ok((url.into(), cookie(BROWSER, &browser, 300)))
     }
+    // Keep the authorization code server-side across the return to the application's origin.
+    pub async fn handoff(
+        &self,
+        p: &'static Provider,
+        state: String,
+        code: String,
+    ) -> Result<String> {
+        self.sql(move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let id = hash(&state);
+            let (site, data): (String, String) = tx.query_row(
+                "SELECT site,data FROM state WHERE id=?1 AND kind=0 AND expires>?2",
+                params![id, now()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let host = SITE
+                .hosts
+                .iter()
+                .find(|h| binding(h, p) == site)
+                .context("unknown login origin")?;
+            let mut pending: Pending = serde_json::from_str(&data)?;
+            pending.code = Some(code);
+            let ticket = random();
+            tx.execute(
+                "UPDATE state SET id=?2,kind=2,data=?3 WHERE id=?1",
+                params![id, hash(&ticket), serde_json::to_string(&pending)?],
+            )?;
+            tx.commit()?;
+            Ok(format!("{}{CALLBACK}?ticket={ticket}", host.origin))
+        })
+        .await
+    }
     pub async fn callback(
         &self,
         h: &Host,
         p: &Provider,
         state: String,
-        code: String,
+        direct_code: Option<String>,
         browser: &str,
     ) -> Result<(String, String)> {
         let site = binding(h, p);
         let id = hash(&state);
-        let data: String = self.sql(move |db| {
-            Ok(db.query_row(
-                "DELETE FROM state WHERE id=?1 AND site=?2 AND kind=0 AND expires>?3 RETURNING data",
-                params![id, site, now()],
-                |r| r.get(0),
-            )?)
-        }).await?;
-        let tx: Pending = serde_json::from_str(&data)?;
-        ensure!(tx.browser == hash(browser), "invalid browser");
+        let kind = if p.callback_origin.is_empty() { 0 } else { 2 };
+        let browser_hash = hash(browser);
+        let tx = self
+            .sql(move |db| {
+                let txn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let data: String = txn.query_row(
+                    "SELECT data FROM state WHERE id=?1 AND site=?2 AND kind=?3 AND expires>?4",
+                    params![id, site, kind, now()],
+                    |r| r.get(0),
+                )?;
+                let pending: Pending = serde_json::from_str(&data)?;
+                ensure!(pending.browser == browser_hash, "invalid browser");
+                txn.execute("DELETE FROM state WHERE id=?1", [id])?;
+                txn.commit()?;
+                Ok(pending)
+            })
+            .await?;
+        let code = direct_code
+            .or(tx.code)
+            .context("missing authorization code")?;
         let client = CoreClient::from_provider_metadata(
             self.metadata(p).await?,
             ClientId::new(p.client.into()),
             self.secrets.get(p.name).cloned(),
         )
-        .set_redirect_uri(RedirectUrl::new(format!("{}{CALLBACK}", h.origin))?);
+        .set_redirect_uri(redirect_uri(h, p)?);
         let tokens = client
             .exchange_code(AuthorizationCode::new(code))?
             .set_pkce_verifier(PkceCodeVerifier::new(tx.verifier))
@@ -246,7 +307,11 @@ impl Auth {
             .context("missing ID token")?;
         let verifier = client
             .id_token_verifier()
-            .set_allowed_algs([CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256]);
+            .set_allowed_algs([match p.signing_algorithm {
+                "ES256" => CoreJwsSigningAlgorithm::EcdsaP256Sha256,
+                "RS256" => CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+                _ => bail!("unsupported ID token signing algorithm"),
+            }]);
         let claims = token.claims(&verifier, &Nonce::new(tx.nonce))?;
         ensure!(
             claims

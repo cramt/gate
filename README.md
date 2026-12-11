@@ -66,7 +66,23 @@ Combine the TLS example with an enabled service and an upstream. The DNS credent
 }
 ```
 
-Register the exact callback `https://app.example.net/_gate/oidc/callback`. Native login uses authorization code with S256 PKCE, state, nonce, verified RS256 ID tokens and opaque host-only cookies. SQLite sessions survive process restarts. Gate forwards the verified issuer and subject as `X-Gate-Issuer` and `X-Gate-Subject` when enabled. Protect backend listeners from direct untrusted access. An API route can set `unauthenticated = "status401"`. Logout uses a confirmation form and same-origin POST.
+Register the exact callback `https://app.example.net/_gate/oidc/callback`. Native login uses authorization code with S256 PKCE, state, nonce, ID tokens verified with the configured signing algorithm and opaque host-only cookies. SQLite sessions survive process restarts. Gate forwards the verified issuer and subject as `X-Gate-Issuer` and `X-Gate-Subject` when enabled. Protect backend listeners from direct untrusted access. An API route can set `unauthenticated = "status401"`. Logout uses a confirmation form and same-origin POST.
+
+For a provider with one registered callback shared by several applications, configure the existing HTTPS callback virtual host and its exact path. For example:
+
+```nix
+services.gate.oidc.providers.company = {
+  issuer = "https://id.example.net/oauth2/openid/company";
+  clientId = "company";
+  clientSecretFile = "/run/secrets/company-oidc";
+  signingAlgorithm = "ES256"; # The default is RS256.
+  sharedCallback = { host = "login.example.net"; path = "/oauth2/callback"; };
+};
+```
+
+For a native policy with `legacyIdentityHeaders = true`, the default user header carries the preferred username (falling back to the subject), and the email header carries only a verified email. Choose `legacyUserClaim = "sub"` to send the stable subject. For a backend that historically expects a signed account name in its email header, set `legacyEmailClaim = "preferred_username"`. This field then denotes an account name.
+
+Register `https://login.example.net/oauth2/callback` with the provider. The callback host can return 404 for its other paths. Gate returns a single-use ticket to the initiating application's canonical origin. That origin checks its browser cookie before Gate exchanges the authorization code and creates the local session. An existing provider SSO session can carry a user through subsequent application logins.
 
 To retain an existing OAuth2 Proxy deployment, define a policy with `forwardAuth.checkUrl` pointing at its internal auth endpoint and `forwardAuth.loginPath` pointing at the local sign-in route. An optional `forwardAuth.unixSocket` selects a Unix transport. A 2xx check admits the request. A 401 starts login on eligible routes and a 403 denies access. `legacyIdentityHeaders` enables the user/email headers for applications that consume them. A protected route can set `passAuthorization = true` when an authenticated application also expects its own authorization header. The auth check itself receives the session cookies. Grant socket access via `services.gate.supplementaryGroups`.
 
