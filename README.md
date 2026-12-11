@@ -1,23 +1,70 @@
 # Gate
 
 Gate is a [Pingora](https://github.com/cloudflare/pingora) reverse proxy for NixOS
-with native OpenID Connect (OIDC). It can take the place of the nginx or httpd
-reverse proxy in a NixOS configuration. Declare your listeners, upstreams and
-virtual hosts under `services.gate`.
+with built-in OpenID Connect (OIDC). It can take the place of nginx or
+httpd as the reverse proxy on your NixOS host. Declare listeners, upstreams,
+access policies and virtual hosts under `services.gate`.
+Gate runs under systemd and serves HTTP/1.1, HTTP/2 and optional HTTP/3.
 
-Nix generates Rust routing tables, compiles a site-specific binary and runs it
-as a systemd service. Routes and access policies ship in the binary. Certificates
-and secrets stay in runtime files. Gate serves HTTP/1.1, HTTP/2 and optional HTTP/3.
+## Why Gate?
+
+On a NixOS host, the module that runs a service can already say how it should
+be reached. For example, we can specify
+
+```nix
+services.nginx = {
+  enable = true;
+  virtualHosts.localhost = {
+    locations."/" = {
+      return = "200 '<html><body>It works</body></html>'";
+      extraConfig = ''
+        default_type text/html;
+      '';
+    };
+  };
+};
+```
+
+We can also let an application declare its own routes. For example, the
+Paperless module in nixpkgs can configure nginx for us.
+
+```nix
+services.paperless = {
+  enable = true;
+  domain = "docs.example.net";
+  configureNginx = true;
+};
+
+# Use the host's existing ACME settings for this virtual host.
+services.nginx.virtualHosts."docs.example.net".enableACME = true;
+```
+
+Paperless adds an nginx upstream for its own address and port, proxies
+`/` to it, serves `/static/` directly and enables WebSockets on `/ws/status`.
+Our certificate setting merges into the same virtual host. By the time Nix
+has combined these declarations, it knows how to route requests for the
+whole machine.
+
+Why stop at generating a configuration file?
+
+Cloudflare built Pingora as a Rust library, so we can build the proxy itself.
+Gate's Nix templates turn familiar options like `virtualHosts` and `locations`
+into typed Rust tables. Nix compiles those tables into a Pingora proxy tailored
+to your host.
+
+That puts your routes and access policies in the same NixOS generation as
+the services they belong to. Roll back the system and the previous proxy
+comes with it. Certificates, secrets and OIDC sessions stay outside the binary.
 
 ## Example
 
-This example publishes a dashboard at `https://app.example.net`. It redirects
-HTTP to HTTPS, obtains a certificate using DNS-01 and signs users in through
-an OIDC provider. The application listens on loopback and can trust the identity
-headers that Gate supplies.
+This example publishes a public dashboard at `https://app.example.net`.
+Gate redirects HTTP to HTTPS and forwards requests to `127.0.0.1:3000` with
+WebSocket support. It answers `/healthz` itself, so a 204 there tells you
+Gate is up even if the dashboard is down.
 
-Add Gate to the inputs of your existing flake and import its NixOS module
-alongside your host configuration.
+Add Gate to an existing flake and import `gate.nixosModules.gate` alongside
+your host modules.
 
 ```nix
 {
@@ -40,13 +87,10 @@ alongside your host configuration.
 }
 ```
 
-Save the following module as `proxy.nix`. Replace the example domains, email,
-issuer and client ID. Register `https://app.example.net/_gate/oidc/callback`
-with the provider. The example assumes RS256 ID tokens and a `groups` claim
-containing a list of names. Adapt the scopes and claims to your provider.
-
-Provision the Cloudflare DNS token and OIDC client secret at the two paths
-below before starting the services. Keep their contents out of the Nix store.
+Save the following module as `proxy.nix`. Replace the domain and email,
+point the domain at your host and have the dashboard listen on
+`127.0.0.1:3000`. For DNS-01 validation, put your Cloudflare DNS API token
+in `/run/secrets/cloudflare-dns` outside the Nix store.
 
 ```nix
 { ... }:
@@ -84,49 +128,20 @@ below before starting the services. Keep their contents out of the Nix store.
       { address = "127.0.0.1"; port = 3000; }
     ];
 
-    oidc.providers.company = {
-      issuer = "https://id.example.net/realms/company";
-      clientId = "dashboard";
-      clientSecretFile = "/run/secrets/dashboard-oidc";
-      scopes = [ "openid" "profile" "groups" ];
-      groupsClaim = "groups";
-    };
-
-    accessPolicies = {
-      login = {
-        provider = "company";
-        passIdentity = true;
-      };
-      operators = {
-        provider = "company";
-        requireAnyGroup = [ "operators" "admins" ];
-        passIdentity = true;
-      };
-    };
-
     virtualHosts."app.example.net" = {
       publicOrigin = "https://app.example.net";
       listeners = [ "http" "https" ];
       forceSSL = true;
       tls.useACMEHost = "app.example.net";
-      access = "login";
+      access = "public";
 
       locations = {
         "/" = {
           proxyTo = "dashboard";
           websocket = true;
         };
-        "/api" = {
-          proxyTo = "dashboard";
-          unauthenticated = "status401";
-        };
-        "/admin" = {
-          proxyTo = "dashboard";
-          access = "operators";
-        };
         "/healthz" = {
           match = "exact";
-          access = "public";
           returnStatus = 204;
         };
       };
@@ -135,24 +150,36 @@ below before starting the services. Keep their contents out of the Nix store.
 }
 ```
 
-| Request | What Gate does |
-| --- | --- |
-| `/` | Redirects a signed-out browser to login. After login, sends `X-Gate-Issuer` and `X-Gate-Subject` to the dashboard. |
-| `/api/events` | Inherits the login policy and returns 401 to unauthenticated clients. |
-| `/admin/users` | Requires membership in either `operators` or `admins`. Other signed-in users receive 403. |
-| `/healthz` | Returns 204 locally. This checks Gate alone. The public exception applies only to that exact path. |
+If your application doesn't support OpenID Connect, Gate can handle sign-in
+for it without a separate [OAuth2 Proxy](https://github.com/oauth2-proxy/oauth2-proxy)
+service. The [native OIDC example](example-proxy.nix) shows how to redirect
+signed-out visitors to your identity provider, return 401 to unauthenticated
+API clients and restrict `/admin` to members of `operators` or `admins`.
+To try it, save that example as `proxy.nix` in place of the module above.
 
-Build and inspect the compiled routes before switching the host.
+Build the host's proxy binary and inspect its compiled routing table and source
+digest before switching.
 
 ```sh
 nix build .#nixosConfigurations.web.config.system.build.gate
 ./result/bin/gate describe
 ```
 
-The generated Rust is available as `config.system.build.gateSource`.
-See the [module options](nix/module.nix), [operations guide](docs/operations.md)
-and [design notes](DESIGN.md) for shared OIDC callbacks, certificate rotation,
-routing rules and tests.
+To read the generated Rust tables directly, build
+`config.system.build.gateSource`.
+
+NixOS handles DNS-01 issuance and renewal through `security.acme`. Once
+the first certificate is ready, Gate can serve HTTPS. On renewal, the
+`reloadServices` hook asks Gate to verify the new certificate and key and
+load them for both TCP and QUIC. Existing connections stay open.
+
+Changing routes or policies restarts `gate.service` with the new binary on
+the next system switch.
+
+See the [module options](nix/module.nix), [operations guide](docs/operations.md),
+[design notes](DESIGN.md) and [testing guide](CONTRIBUTING.md) for shared OIDC
+callbacks, forward authentication, routing rules, certificate rotation and VM
+checks.
 
 ## License
 
