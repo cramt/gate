@@ -78,15 +78,23 @@ struct Pending {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     code: Option<String>,
 }
+struct Issuer {
+    secret: ClientSecret,
+    metadata: Mutex<Option<(Instant, CoreProviderMetadata)>>,
+}
+
 pub struct Auth {
     db: Arc<Store>,
     http: reqwest::Client,
-    secrets: HashMap<Text, ClientSecret>,
-    metadata: Mutex<HashMap<Text, (Instant, CoreProviderMetadata)>>,
+    issuers: HashMap<Text, Issuer>,
 }
 impl Auth {
     pub fn open() -> Result<Option<Arc<Self>>> {
-        if SITE.policies.iter().all(|p| !p.check.is_empty()) {
+        if !SITE
+            .policies
+            .iter()
+            .any(|p| matches!(p.backend, AuthBackend::Oidc(_)))
+        {
             return Ok(None);
         }
         let db =
@@ -96,22 +104,27 @@ impl Auth {
         let dir = PathBuf::from(
             std::env::var_os("CREDENTIALS_DIRECTORY").context("credentials directory missing")?,
         );
-        let mut secrets = HashMap::new();
+        let mut issuers = HashMap::new();
         for p in SITE.providers {
             let s = fs::read_to_string(dir.join(p.credential))?;
             let s = s.trim_end();
             ensure!(!s.is_empty(), "empty credential");
-            secrets.insert(p.name, ClientSecret::new(s.into()));
+            issuers.insert(
+                p.name,
+                Issuer {
+                    secret: ClientSecret::new(s.into()),
+                    metadata: Mutex::new(None),
+                },
+            );
         }
         Ok(Some(Arc::new(Self {
             db,
-            secrets,
+            issuers,
             http: reqwest::Client::builder()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(10))
                 .build()?,
-            metadata: Default::default(),
         })))
     }
     async fn storage<T: Send + 'static>(
@@ -122,8 +135,8 @@ impl Auth {
         tokio::task::spawn_blocking(move || f(&db)).await?
     }
     async fn metadata(&self, p: &Provider) -> Result<CoreProviderMetadata> {
-        let mut cache = self.metadata.lock().await;
-        if let Some((t, m)) = cache.get(p.name) {
+        let mut cache = self.issuers[p.name].metadata.lock().await;
+        if let Some((t, m)) = cache.as_ref() {
             if t.elapsed() < Duration::from_secs(300) {
                 return Ok(m.clone());
             }
@@ -137,7 +150,7 @@ impl Auth {
                     .is_some_and(|e| e.url().scheme() == "https"),
             "invalid issuer endpoints"
         );
-        cache.insert(p.name, (Instant::now(), m.clone()));
+        *cache = Some((Instant::now(), m.clone()));
         Ok(m)
     }
     pub async fn start(
@@ -154,7 +167,7 @@ impl Auth {
         let client = CoreClient::from_provider_metadata(
             self.metadata(p).await?,
             ClientId::new(p.client.into()),
-            self.secrets.get(p.name).cloned(),
+            Some(self.issuers[p.name].secret.clone()),
         )
         .set_redirect_uri(redirect_uri(h, p)?);
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
@@ -214,7 +227,7 @@ impl Auth {
         let client = CoreClient::from_provider_metadata(
             self.metadata(p).await?,
             ClientId::new(p.client.into()),
-            self.secrets.get(p.name).cloned(),
+            Some(self.issuers[p.name].secret.clone()),
         )
         .set_redirect_uri(redirect_uri(h, p)?);
         let tokens = client

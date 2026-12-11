@@ -10,11 +10,22 @@ A NixOS configuration chooses the listeners, applications and access policies of
 4. The generation's systemd unit runs that executable as the dedicated Gate user. It uses low-port capabilities only when the listener set needs them. Readiness covers bound ports. Certificate availability is tracked separately so DNS issuance can complete after boot.
 5. A site or policy change produces another binary. System-generation rollback restores the previous executable. The ACME directory and redb state follow their own lifetimes.
 
+## The Nix to Rust boundary
+
+| Responsibility | Owner | Contract |
+| --- | --- | --- |
+| Merge declarations and validate references | [NixOS module](nix/module.nix) | Each route selects one action. A host can use several policies for one native provider or use forward authentication. Aliases must be unique on each listener. |
+| Render configuration as data | [Site renderer](nix/render.nix) and [Rust syntax helpers](nix/rust.nix) | Attribute sets render in key order. Lists retain declaration order. Configuration strings pass through one Rust literal encoder that preserves Nix store references. |
+| Define the compiled representation | [Rust model](src/model.rs) | Enum variants carry the data for a match, an action, or an authentication backend. The compiler checks the handlers and the CLI inventory against these variants. |
+| Prepare request lookup | [Routing](src/routing.rs) | Each listener has its own hostname and alias index. Each host has a route table, an optional native login provider, and its shared callback paths. |
+
+The configured package constructs these indexes during its Cargo tests. Invalid origins, regexes, client networks, header declarations and forward-auth URLs can fail the build with deployment credentials still offline. At service start Gate prepares the indexes once for its workers. The daemon also opens the credentials, certificate files and redb state that belong to the deployment. The renderer check compiles a synthetic site and reads its Rust values back, including Unicode, literal backslashes, capture substitutions and a referenced store file.
+
 ## Request handling
 
 TCP accepts HTTP/1.1 and negotiates HTTP/2 over TLS. An optional UDP endpoint accepts HTTP/3. QUIC verifies request authority against SNI and passes the request with its observed client address over a private listener-specific Unix socket. Both transports use Pingora's routing and authorization hooks.
 
-Gate resolves the authority on the receiving listener, checks the canonical port, and normalizes the path before matching. Exact matches win, then regexes in declaration order, then the longest segment prefix. A route has one action. It can proxy to a named pool, serve a confined file, redirect, or send a local status. Routes inherit host access policy and can explicitly override it. Unknown hosts and unmatched paths are rejected. Headers from clients cannot supply a verified user identity or client IP.
+TCP certificate selection, request authority and plaintext redirects use the receiving listener's hostname index. A TLS handshake records the name the client used, its canonical public port and the listener's HTTP/3 advertisement. An alias can therefore belong to different hosts on disjoint listeners. Gate checks the request authority and port, then normalizes the path before matching. Exact matches use a hash lookup. Regexes run in declaration order and segment prefixes run longest first. An excluded match falls through to the next eligible route. A route has one action. It can proxy to a named pool, serve a confined file, redirect, or send a local status. Routes inherit host access policy and can explicitly override it. Unknown hosts and unmatched paths are rejected. Headers from clients cannot supply a verified user identity or client IP.
 
 TCP and QUIC use rustls with the same SNI certificate resolver. Reload checks the chain against its trust roots, verifies every configured DNS name, and checks that the private key matches. Each handshake checks the cached chain's validity interval. The Nix package disables server session resumption so reconnecting clients receive the current certificate. Pingora 0.9.1 creates its own TCP server configuration, so the package applies a small patch to the vendored rustls server defaults. Standalone Cargo builds use upstream defaults.
 
@@ -26,11 +37,28 @@ Native OIDC uses the Rust OpenID Connect client directly inside Pingora. The def
 
 The daemon opens one redb handle. Login and logout transitions commit durably before Gate returns success. Requests coalesce the latest activity time per session in memory. Gate flushes those timestamps every five seconds or under batch pressure (256 distinct sessions), updating only records that still exist. A crash can lose recent activity and cause slightly earlier idle expiry. A maintenance pass removes expired records every five minutes.
 
+Provider discovery and signing-key retrieval share a five-minute cache per configured provider. Concurrent logins for that provider share a refresh. Other providers can discover or use their own metadata while that refresh is in flight.
+
 A deployment can instead retain an existing OAuth2 Proxy and its cookies through a forward-auth policy. The check endpoint is a trusted backend. An unsuccessful check cannot authorize an upstream request. Backend listeners accepting identity headers must be reachable only through the proxy or a separately trusted path.
 
 ACME account state, DNS provider credentials and renewal belong to nixpkgs. Gate reads the resulting chain and private key with the certificate's configured group. The renewal hook asks Gate to validate and publish the replacement. TCP and QUIC select from the same in-memory certificate set. A malformed replacement leaves the previous verified pair available through its validity period. The process also reconciles files every minute.
 
 OIDC client secrets and signed-link keys enter via systemd credentials. Certificate keys, credential contents, transient login codes and session database contents are outside the compiled site. Certificate and credential paths are part of it.
+
+## Performance boundaries
+
+Host, exact-route, policy, callback and upstream-name lookup use indexes prepared at startup. Regex and prefix fallback cost grows with the number of eligible entries examined on the selected host. Static-file reads, upstream requests and OIDC checks have separate I/O costs.
+
+A loopback comparison against revision `61621d6` measured serial HTTP/1.1 requests to local status routes. Half hit a rotating exact route on the last host and half fell through to its 404 prefix. The client and single-worker server ran on separate cores with access logging disabled. Each value is the median of three runs of 6,800 requests after warm-up.
+
+| Hosts | Exact routes on the active host | Gate CPU per request, previous → indexed | Client p95, previous → indexed |
+| ---: | ---: | ---: | ---: |
+| 3 | 4 | 43.7 → 40.8 µs | 207 → 200 µs |
+| 128 | 1,024 | 55.4 → 42.2 µs | 231 → 214 µs |
+
+Each HTTP/3 stream opens a private Unix connection and runs an HTTP/1 bridge exchange. This gives QUIC the same Pingora policy path and backpressure as TCP. Comparing HTTP/2 and HTTP/3 under the same upstream load measures the cost of the two transport paths. Profiling Unix socket setup and stream forwarding can then identify the bridge’s share.
+
+Native session activity shares a lock with the redb maintenance worker. Flushing a batch holds the write lock through commit, and the five-minute expiry scan holds it while examining the session and login tables. To quantify that contention, measure authenticated p95 and p99 latency through a flush and a prune, recording session count and storage latency.
 
 ## Compatibility and operating boundaries
 

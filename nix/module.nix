@@ -50,10 +50,10 @@ let
         307
         308
       ]) 302;
-      target = req types.str;
+      target = req types.nonEmptyStr;
     })) null;
     file = opt (types.nullOr (sub {
-      root = req types.str;
+      root = req types.nonEmptyStr;
       relative = req types.str;
       downloadNameParameter = text;
     })) null;
@@ -152,7 +152,7 @@ let
           let
             a = cfg.accessPolicies.${p} or { };
           in
-          if (a.forwardAuth or null) != null then "external" else a.provider or ""
+          if (a.forwardAuth or null) != null then { forward = true; } else { oidc = a.provider or ""; }
         ) (builtins.filter (p: p != "public") ps)
       );
     in
@@ -397,7 +397,7 @@ in
     accessPolicies = collection {
       provider = text;
       forwardAuth = opt (types.nullOr (sub {
-        checkUrl = req types.str;
+        checkUrl = req types.nonEmptyStr;
         unixSocket = optionalText;
         loginPath = opt types.str "/oauth2/start";
       })) null;

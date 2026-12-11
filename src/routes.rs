@@ -1,19 +1,18 @@
-use crate::{model::*, site::SITE};
+use crate::{model::*, routing::Routing, site::SITE};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use md5::{Digest, Md5};
 use pingora::utils::tls::WrappedX509;
 use pingora::{http::ResponseHeader, proxy::Session};
-use regex::{Captures, Regex};
-use std::{collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc};
+use regex::Captures;
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use x509_parser::prelude::{FromDer, X509Certificate};
 pub struct Rules {
     pub hostname: http::HeaderValue,
-    pub external: HashMap<Text, reqwest::Client>,
-    patterns: HashMap<Text, Regex>,
-    networks: HashMap<Text, ipnet::IpNet>,
+    pub external: HashMap<Text, (reqwest::Client, url::Url)>,
+    pub routing: Routing,
     secrets: HashMap<Text, Vec<u8>>,
     pub cas: HashMap<Text, Arc<[WrappedX509]>>,
 }
@@ -23,26 +22,22 @@ impl Rules {
         let mut v = Self {
             hostname: http::HeaderValue::from_str(hostname.trim())?,
             external: Default::default(),
-            patterns: Default::default(),
-            networks: Default::default(),
+            routing: Routing::new(&SITE)?,
             secrets: Default::default(),
             cas: Default::default(),
         };
         for p in SITE.policies {
-            if !p.check.is_empty() {
-                let u = url::Url::parse(p.check)?;
-                ensure!(
-                    matches!(u.scheme(), "https" | "http") && u.host_str().is_some(),
-                    "invalid forward-auth URL"
-                );
+            if let AuthBackend::Forward { check, socket, .. } = p.backend {
+                let url =
+                    check_url(check).with_context(|| format!("forward-auth policy {}", p.name))?;
                 let mut c = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .no_proxy()
                     .timeout(std::time::Duration::from_secs(5));
-                if !p.socket.is_empty() {
-                    c = c.unix_socket(p.socket);
+                if !socket.is_empty() {
+                    c = c.unix_socket(socket);
                 }
-                v.external.insert(p.name, c.build()?);
+                v.external.insert(p.name, (c.build()?, url));
             }
         }
         for pool in SITE.pools {
@@ -62,28 +57,6 @@ impl Rules {
         }
         for h in SITE.hosts {
             for r in h.routes {
-                if r.pattern {
-                    v.patterns.insert(r.path, Regex::new(r.path)?);
-                }
-                for n in r.networks {
-                    v.networks.insert(*n, n.parse()?);
-                }
-                for &(key, val) in r.req_headers.iter().chain(r.res_headers) {
-                    let k = http::HeaderName::from_bytes(key.as_bytes())?;
-                    http::HeaderValue::from_str(val)?;
-                    ensure!(
-                        !matches!(
-                            k.as_str(),
-                            "content-length"
-                                | "transfer-encoding"
-                                | "connection"
-                                | "upgrade"
-                                | "set-cookie"
-                                | "cookie"
-                        ) && !k.as_str().starts_with("x-gate-"),
-                        "reserved header {key}"
-                    );
-                }
                 if !r.signed.is_empty() && !v.secrets.contains_key(r.signed) {
                     let dir = std::env::var_os("CREDENTIALS_DIRECTORY")
                         .context("missing signing credential")?;
@@ -101,44 +74,6 @@ impl Rules {
             }
         }
         Ok(Arc::new(v))
-    }
-    pub fn select<'p>(
-        &self,
-        h: &'static Host,
-        path: &'p str,
-    ) -> Option<(&'static Route, Option<Captures<'p>>)> {
-        let eligible = |r: &&Route| !r.exclude.iter().any(|s| path.starts_with(s));
-        if let Some(r) = h
-            .routes
-            .iter()
-            .filter(eligible)
-            .find(|r| !r.pattern && r.exact && r.path == path)
-        {
-            return Some((r, None));
-        }
-        for r in h.routes.iter().filter(eligible).filter(|r| r.pattern) {
-            if let Some(c) = self.patterns[r.path].captures(path) {
-                return Some((r, Some(c)));
-            }
-        }
-        h.routes
-            .iter()
-            .filter(eligible)
-            .filter(|r| {
-                !r.pattern
-                    && !r.exact
-                    && (path == r.path
-                        || r.path == "/"
-                        || path
-                            .strip_prefix(r.path)
-                            .is_some_and(|s| r.path.ends_with('/') || s.starts_with('/')))
-            })
-            .max_by_key(|r| r.path.len())
-            .map(|r| (r, None))
-    }
-    pub fn allowed(&self, r: &Route, ip: Option<IpAddr>) -> bool {
-        r.networks.is_empty()
-            || ip.is_some_and(|a| r.networks.iter().any(|n| self.networks[n].contains(&a)))
     }
     pub fn signed(&self, r: &Route, path: &str, query: &str) -> u16 {
         if r.signed.is_empty() {
@@ -183,7 +118,12 @@ pub fn expand(template: &str, caps: &Option<Captures<'_>>, path: &str) -> String
     }
     result.replace("{path}", path)
 }
-pub async fn file(s: &mut Session, r: &Route, relative: String) -> pingora::Result<bool> {
+pub async fn file(
+    s: &mut Session,
+    file: &FileAction,
+    response_headers: &[(Text, Text)],
+    relative: String,
+) -> pingora::Result<bool> {
     if !matches!(s.req_header().method.as_str(), "HEAD" | "GET") {
         return crate::proxy::reply(s, 405, &[("allow", "GET, HEAD")], "").await;
     }
@@ -192,7 +132,7 @@ pub async fn file(s: &mut Session, r: &Route, relative: String) -> pingora::Resu
         return crate::proxy::reply(s, 400, &[], "").await;
     };
     let name = name.into_owned();
-    let root = r.root;
+    let root = file.root;
     let mime = mime_guess::from_path(&name)
         .first_or_octet_stream()
         .to_string();
@@ -279,8 +219,8 @@ pub async fn file(s: &mut Session, r: &Route, relative: String) -> pingora::Resu
             format!("bytes {start}-{}/{len}", start + count - 1),
         )?;
     }
-    if !r.download_name.is_empty() {
-        let arg = crate::proxy::param(s.req_header().uri.query().unwrap_or(""), r.download_name);
+    if !file.download_name.is_empty() {
+        let arg = crate::proxy::param(s.req_header().uri.query().unwrap_or(""), file.download_name);
         let filename = arg
             .as_deref()
             .unwrap_or("")
@@ -294,7 +234,7 @@ pub async fn file(s: &mut Session, r: &Route, relative: String) -> pingora::Resu
         };
         h.insert_header("content-disposition", value)?;
     }
-    for &(k, v) in r.res_headers {
+    for &(k, v) in response_headers {
         h.insert_header(k, v)?;
     }
     crate::proxy::advertise(s, &mut h)?;
@@ -322,6 +262,15 @@ pub async fn file(s: &mut Session, r: &Route, relative: String) -> pingora::Resu
         }
     }
     Ok(true)
+}
+
+pub(crate) fn check_url(value: &str) -> Result<url::Url> {
+    let url = url::Url::parse(value)?;
+    ensure!(
+        matches!(url.scheme(), "https" | "http") && url.host_str().is_some(),
+        "invalid forward-auth URL"
+    );
+    Ok(url)
 }
 
 fn nginx_key(s: &str) -> Result<&str> {

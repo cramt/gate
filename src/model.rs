@@ -27,15 +27,39 @@ pub struct Host {
     pub redirect_status: u16,
     pub routes: &'static [Route],
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteMatch {
+    Exact,
+    Regex,
+    Prefix,
+}
+
 #[derive(Debug)]
-pub struct Route {
-    pub pattern: bool,
-    pub rewrite: Text,
-    pub redirect: Text,
-    pub redirstatus: u16,
+pub struct FileAction {
     pub root: Text,
     pub relative: Text,
     pub download_name: Text,
+}
+
+#[derive(Debug)]
+pub enum Action {
+    Proxy {
+        pool: Text,
+        strip: bool,
+        rewrite: Text,
+    },
+    Return(u16),
+    Redirect {
+        target: Text,
+        status: u16,
+    },
+    File(FileAction),
+}
+
+#[derive(Debug)]
+pub struct Route {
+    pub matcher: RouteMatch,
+    pub action: Action,
     pub signed: Text,
     pub nginx_key: bool,
     pub pass_authorization: bool,
@@ -50,10 +74,6 @@ pub struct Route {
     pub max_body: u64,
     pub strict_cookies: bool,
     pub path: Text,
-    pub exact: bool,
-    pub upstream: Text,
-    pub status: u16,
-    pub strip: bool,
     pub websocket: bool,
     pub policy: Text,
     pub api: bool,
@@ -86,14 +106,21 @@ pub struct Provider {
     pub callback_origin: Text,
     pub callback_path: Text,
 }
+#[derive(Debug, Clone, Copy)]
+pub enum AuthBackend {
+    Oidc(Text),
+    Forward {
+        check: Text,
+        socket: Text,
+        login: Text,
+    },
+}
+
 #[derive(Debug)]
 pub struct Policy {
     pub name: Text,
-    pub provider: Text,
+    pub backend: AuthBackend,
     pub groups: &'static [Text],
-    pub check: Text,
-    pub socket: Text,
-    pub login: Text,
     pub legacy: bool,
     pub user_from_subject: bool,
     pub email_from_username: bool,

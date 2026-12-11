@@ -32,6 +32,10 @@
       );
       checks = each (system: {
         inherit (self.packages.${system}) gate;
+        render = import ./tests/render.nix {
+          pkgs = nixpkgs.legacyPackages.${system};
+          module = self.nixosModules.gate;
+        };
         login = import ./tests/login.nix {
           pkgs = nixpkgs.legacyPackages.${system};
           module = self.nixosModules.gate;

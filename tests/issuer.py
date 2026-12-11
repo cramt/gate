@@ -117,6 +117,11 @@ class Handler(BaseHTTPRequestHandler):
                 200, self.headers.get("X-Gate-Subject", "anonymous"), "text/plain"
             )
         elif path.path == urlparse(ISS).path + "/.well-known/openid-configuration":
+            if PORT == 9445 and (root / "hold-shared-discovery").exists():
+                (root / "discovery-started").touch()
+                deadline = time.monotonic() + 15
+                while not (root / "release-discovery").exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
             self.answer(
                 200,
                 json.dumps(

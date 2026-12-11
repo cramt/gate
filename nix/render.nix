@@ -5,23 +5,13 @@
   certs,
 }:
 let
-  quote =
-    s:
-    if builtins.match ".*[[:cntrl:]].*" s != null then
-      throw "gate: control character in string"
-    else
-      builtins.toJSON s;
+  rust = import ./rust.nix { inherit lib; };
+  inherit (rust) array struct;
+  quote = rust.string;
   inherit (lib) boolToString;
-  array = values: "&[" + lib.concatStringsSep ",\n" values + "]";
   strings = values: array (map quote values);
   optionalString = value: quote (if value == null then "" else value);
   table = render: attrs: array (lib.mapAttrsToList render attrs);
-  struct =
-    name: fields:
-    name
-    + " {\n"
-    + lib.concatStringsSep ",\n" (lib.mapAttrsToList (key: value: "  ${key}: ${value}") fields)
-    + "\n}";
   headers = attrs: array (lib.mapAttrsToList (name: value: "(${quote name}, ${quote value})") attrs);
   listener =
     name: l:
@@ -76,23 +66,37 @@ let
       };
     in
     if source == null then "None" else "Some(${struct "Certificate" fields})";
+  action =
+    r:
+    if r.proxyTo != null then
+      struct "Action::Proxy" {
+        pool = quote r.proxyTo;
+        strip = boolToString r.stripPrefix;
+        rewrite = optionalString r.rewritePath;
+      }
+    else if r.returnStatus != null then
+      "Action::Return(${toString r.returnStatus})"
+    else if r.redirect != null then
+      struct "Action::Redirect" {
+        target = quote r.redirect.target;
+        status = toString r.redirect.status;
+      }
+    else
+      "Action::File(${
+        struct "FileAction" {
+          root = quote r.file.root;
+          relative = quote r.file.relative;
+          download_name = quote r.file.downloadNameParameter;
+        }
+      })";
   route =
-    host: path: pattern: r:
+    host: path: matcher: r:
     struct "Route" {
+      inherit matcher;
       path = quote path;
-      pattern = boolToString pattern;
-      exact = boolToString (r.match == "exact");
-      upstream = optionalString r.proxyTo;
-      status = toString (if r.returnStatus == null then 0 else r.returnStatus);
-      strip = boolToString r.stripPrefix;
+      action = action r;
       websocket = boolToString r.websocket;
       policy = quote (if r.access == null then host.access else r.access);
-      rewrite = optionalString r.rewritePath;
-      redirect = quote (if r.redirect == null then "" else r.redirect.target);
-      redirstatus = toString (if r.redirect == null then 0 else r.redirect.status);
-      root = quote (if r.file == null then "" else r.file.root);
-      download_name = quote (if r.file == null then "" else r.file.downloadNameParameter);
-      relative = quote (if r.file == null then "" else r.file.relative);
       signed = optionalString r.signedLink;
       nginx_key = boolToString (
         r.signedLink != null && cfg.signedLinks.${r.signedLink}.format == "nginx-set"
@@ -122,7 +126,10 @@ let
       redirect_status = toString h.httpRedirectStatus;
       certificate = certificate h.tls;
       routes = array (
-        lib.mapAttrsToList (p: route h p false) h.locations ++ map (r: route h r.regex true r) h.patterns
+        lib.mapAttrsToList (
+          p: r: route h p (if r.match == "exact" then "RouteMatch::Exact" else "RouteMatch::Prefix") r
+        ) h.locations
+        ++ map (r: route h r.regex "RouteMatch::Regex" r) h.patterns
       );
     };
   provider =
@@ -144,15 +151,20 @@ let
     name: p:
     struct "Policy" {
       name = quote name;
-      provider = quote p.provider;
+      backend =
+        if p.forwardAuth == null then
+          "AuthBackend::Oidc(${quote p.provider})"
+        else
+          struct "AuthBackend::Forward" {
+            check = quote p.forwardAuth.checkUrl;
+            socket = optionalString p.forwardAuth.unixSocket;
+            login = quote p.forwardAuth.loginPath;
+          };
       groups = strings p.requireAnyGroup;
       identity = boolToString p.passIdentity;
       legacy = boolToString p.legacyIdentityHeaders;
       user_from_subject = boolToString (p.legacyUserClaim == "sub");
       email_from_username = boolToString (p.legacyEmailClaim == "preferred_username");
-      check = quote (if p.forwardAuth == null then "" else p.forwardAuth.checkUrl);
-      socket = optionalString (if p.forwardAuth == null then null else p.forwardAuth.unixSocket);
-      login = quote (if p.forwardAuth == null then "" else p.forwardAuth.loginPath);
     };
   site = struct "Site" {
     listeners = table listener cfg.listeners;

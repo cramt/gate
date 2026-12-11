@@ -5,14 +5,17 @@ mod proxy;
 mod quic;
 mod ready;
 mod routes;
+mod routing;
 mod site;
 mod tls;
 use anyhow::{ensure, Result};
+use model::{Action, RouteMatch};
 use pingora::{
     listeners::{tls::TlsSettings, TcpSocketOptions},
     proxy::http_proxy_service,
     server::{configuration::ServerConf, Server},
 };
+use routing::ListenerHosts;
 use site::SITE;
 use std::sync::Arc;
 fn main() -> Result<()> {
@@ -30,21 +33,18 @@ fn main() -> Result<()> {
             for h in SITE.hosts {
                 println!("host {} {}", h.name, h.origin);
                 for r in h.routes {
-                    let action = if !r.upstream.is_empty() {
-                        format!("proxy {}", r.upstream)
-                    } else if !r.redirect.is_empty() {
-                        format!("redirect {} {}", r.redirstatus, r.redirect)
-                    } else if !r.root.is_empty() {
-                        format!("file {}", r.root)
-                    } else {
-                        format!("return {}", r.status)
+                    let action = match &r.action {
+                        Action::Proxy { pool, .. } => format!("proxy {pool}"),
+                        Action::Redirect { status, target } => {
+                            format!("redirect {status} {target}")
+                        }
+                        Action::File(file) => format!("file {}", file.root),
+                        Action::Return(status) => format!("return {status}"),
                     };
-                    let matcher = if r.pattern {
-                        "regex"
-                    } else if r.exact {
-                        "exact"
-                    } else {
-                        "prefix"
+                    let matcher = match r.matcher {
+                        RouteMatch::Regex => "regex",
+                        RouteMatch::Exact => "exact",
+                        RouteMatch::Prefix => "prefix",
                     };
                     println!("  {matcher} {} -> {action} [{}]", r.path, r.policy);
                 }
@@ -75,14 +75,15 @@ fn main() -> Result<()> {
     let auth = auth::Auth::open()?;
     let rules = routes::Rules::load()?;
     for l in SITE.listeners {
+        let hosts = Arc::new(ListenerHosts::new(l, SITE.hosts)?);
         let mut service = http_proxy_service(
             &srv.configuration,
-            proxy::Gateway::new(l, auth.clone(), false, rules.clone()),
+            proxy::Gateway::new(l, hosts.clone(), auth.clone(), false, rules.clone()),
         );
         if l.redirect_plain {
             service
                 .endpoints()
-                .set_pre_tls_callback(Arc::new(plain::Redirect(l)));
+                .set_pre_tls_callback(Arc::new(plain::Redirect(hosts.clone())));
         }
         for address in l.binds {
             let addr: std::net::SocketAddr = address.parse()?;
@@ -91,8 +92,9 @@ fn main() -> Result<()> {
                 opt.ipv6_only = Some(true);
             }
             if l.https {
-                let mut settings = TlsSettings::with_callbacks(Box::new(tls::Handshake))?;
-                settings.set_cert_resolver(Arc::new(tls::Resolver(cache.clone(), l.name)));
+                let mut settings =
+                    TlsSettings::with_callbacks(Box::new(tls::Handshake(hosts.clone())))?;
+                settings.set_cert_resolver(Arc::new(tls::Resolver(cache.clone(), hosts.clone())));
                 settings.enable_h2();
                 service.add_tls_with_settings(address, Some(opt), settings);
             } else {
@@ -104,14 +106,14 @@ fn main() -> Result<()> {
             let path = quic::socket(l);
             let mut inner = http_proxy_service(
                 &srv.configuration,
-                proxy::Gateway::new(l, auth.clone(), true, rules.clone()),
+                proxy::Gateway::new(l, hosts.clone(), auth.clone(), true, rules.clone()),
             );
             inner.add_uds(
                 path.to_str().unwrap(),
                 Some(std::os::unix::fs::PermissionsExt::from_mode(0o600)),
             );
             srv.add_service(inner);
-            quic::start(l, cache.clone())?;
+            quic::start(l, cache.clone(), hosts, path)?;
         }
     }
     ready::notify()?;

@@ -22,6 +22,21 @@ pkgs.testers.runNixOSTest {
         listeners = [ "test" ];
         access = "public";
         locations."/".proxyTo = "app";
+        locations."/docs" = { returnStatus = 410; };
+        locations."/docs/pages/" = {
+          returnStatus = 418;
+          excludePrefix = [ "/docs/pages/raw" ];
+        };
+        locations."/docs/special/fixed" = { match = "exact"; returnStatus = 204; };
+        locations."/docs/special/pass" = {
+          match = "exact";
+          returnStatus = 410;
+          excludePrefix = [ "/docs/special/pass" ];
+        };
+        patterns = [
+          { regex = "^/docs/special/([a-z]+)$"; redirect.target = "/first/$1"; }
+          { regex = "^/docs/special/"; returnStatus = 409; }
+        ];
         locations."/health" = {
           match = "exact";
           returnStatus = 204;
@@ -42,6 +57,13 @@ pkgs.testers.runNixOSTest {
     assert edge.succeed(base + "/") == "from backend"
     assert edge.succeed(base + "/health -o /dev/null -w '%{http_code}'") == "204"
     assert edge.succeed("curl -s http://127.0.0.1:8099/ -o /dev/null -w '%{http_code}'") == "421"
+    for path, expected in [
+        ("/docs", "410"), ("/docs/pages/item", "418"), ("/docs/pages", "410"),
+        ("/docs/pages/raw/item", "410"), ("/docs-extra", "404"),
+        ("/docs/special/fixed", "204"), ("/docs/special/123", "409"),
+    ]:
+        assert edge.succeed(base + path + " -o /dev/null -w '%{http_code}'") == expected, path
+    assert edge.succeed(base + "/docs/special/pass -o /dev/null -w '%{redirect_url}'") == "http://edge.test:8099/first/pass"
     edge.succeed("systemctl reload gate")
   '';
 }

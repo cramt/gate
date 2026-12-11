@@ -14,6 +14,8 @@ pkgs.testers.runNixOSTest {
       "central.test"
       "shared.test"
       "legacy.test"
+      "alternate.test"
+      "alias.test"
     ];
     systemd.services.fixture = {
       wantedBy = [ "multi-user.target" ];
@@ -24,7 +26,7 @@ pkgs.testers.runNixOSTest {
         if [ ! -e server.pem ]; then
           openssl req -x509 -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -newkey rsa:2048 -nodes -subj /CN=Gate-Test-CA -days 2 -keyout ca.key -out ca.pem
           openssl req -new -newkey rsa:2048 -nodes -subj /CN=app.test -keyout server.key -out leaf.csr
-          echo 'subjectAltName=DNS:app.test,DNS:id.test,DNS:legacy.test,DNS:central.test,DNS:shared.test' >ext
+          echo 'subjectAltName=DNS:app.test,DNS:id.test,DNS:legacy.test,DNS:central.test,DNS:shared.test,DNS:alternate.test,DNS:alias.test' >ext
           openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile ext -out server.pem
           openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=Unrelated-CA -days 2 -keyout other.key -out other.pem
           printf fixture-pass >client-secret
@@ -63,6 +65,20 @@ pkgs.testers.runNixOSTest {
         protocol = "https";
         http3 = true;
         redirectPlainHTTP = true;
+      };
+      listeners.tcp = {
+        addresses = [ "127.0.0.1" ];
+        port = 9446;
+        protocol = "https";
+      };
+      virtualHosts."alternate.test" = {
+        publicOrigin = "https://alternate.test:9446";
+        listeners = [ "tcp" ];
+        serverAliases = [ "alias.test" ];
+        access = "public";
+        tls.files = { fullchainFile = "/run/fixture/server.pem"; keyFile = "/run/fixture/server.key"; };
+        tls.trustBundleFile = "/run/fixture/ca.pem";
+        locations."/".returnStatus = 204;
       };
       oidc.providers.demo = {
         issuer = "https://id.test:9444";
@@ -115,6 +131,7 @@ pkgs.testers.runNixOSTest {
         legacyIdentityHeaders = true;
       };
       virtualHosts."legacy.test" = {
+        serverAliases = [ "alias.test" ];
         publicOrigin = "https://legacy.test:9443";
         listeners = [ "edge" ];
         access = "legacy";
@@ -135,7 +152,7 @@ pkgs.testers.runNixOSTest {
         app.endpoints = [ { address = "127.0.0.1"; port = 8100; } ];
       };
       virtualHosts."app.test" = {
-        listeners = [ "edge" ];
+        listeners = [ "edge" "tcp" ];
         publicOrigin = "https://app.test:9443";
         access = "staff";
         tls.files = {
@@ -200,6 +217,13 @@ pkgs.testers.runNixOSTest {
     def status(path):
         return edge.succeed(c + " -o /dev/null -w '%{http_code}' " + base + path)
     assert status("/api") == "401"
+    edge.wait_for_open_port(9445)
+    edge.succeed("touch /run/fixture/hold-shared-discovery")
+    edge.succeed("systemd-run --unit=held-login --remain-after-exit curl -fsS --cacert /run/fixture/ca.pem -o /dev/null https://shared.test:9443/_gate/oidc/start")
+    edge.wait_for_file("/run/fixture/discovery-started")
+    assert edge.succeed(c + " --max-time 5 -o /dev/null -w '%{http_code}' " + base + "/_gate/oidc/start") == "302"
+    edge.succeed("touch /run/fixture/release-discovery")
+    edge.wait_until_succeeds("test \"$(systemctl show held-login -p SubState --value)\" = exited")
     assert edge.succeed(c + " -L -H 'Accept: text/html' " + base + "/work?q=1") == "verified-operator"
     assert status("/admin") == "403"
     edge.wait_for_open_port(9445)

@@ -1,10 +1,13 @@
 // HTTP/3 terminates on the public UDP port. A private per-listener Unix socket
 // sends every accepted request through exactly the same Pingora policy hooks.
-use crate::{model::Listener, tls};
+use crate::{model::Listener, routing::ListenerHosts, tls};
 use anyhow::{Context, Result};
 use bytes::{Buf, Bytes};
 use http_body_util::BodyExt;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 pub fn socket(l: &Listener) -> PathBuf {
     let index = crate::site::SITE
         .listeners
@@ -14,12 +17,17 @@ pub fn socket(l: &Listener) -> PathBuf {
     PathBuf::from(std::env::var_os("RUNTIME_DIRECTORY").unwrap_or_else(|| "/run/gate".into()))
         .join(format!("h3-{index}.sock"))
 }
-pub fn start(l: &'static Listener, cache: Arc<tls::Certificates>) -> Result<()> {
+pub fn start(
+    l: &'static Listener,
+    cache: Arc<tls::Certificates>,
+    hosts: Arc<ListenerHosts>,
+    bridge: PathBuf,
+) -> Result<()> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(tls::Resolver(cache, l.name)));
+        .with_cert_resolver(Arc::new(tls::Resolver(cache, hosts)));
     tls.alpn_protocols = vec![b"h3".to_vec()];
     tls.send_tls13_tickets = 0;
     let cfg = quinn::ServerConfig::with_crypto(Arc::new(
@@ -52,15 +60,20 @@ pub fn start(l: &'static Listener, cache: Arc<tls::Certificates>) -> Result<()> 
             )?);
         }
     }
+    let bridge: Arc<Path> = bridge.into();
     std::thread::spawn(move || {
         rt.block_on(async move {
-            futures_util::future::join_all(ends.into_iter().map(|ep| async move {
-                while let Some(incoming) = ep.accept().await {
-                    tokio::spawn(async move {
-                        if let Ok(conn) = incoming.await {
-                            let _ = serve(conn, l).await;
-                        }
-                    });
+            futures_util::future::join_all(ends.into_iter().map(|ep| {
+                let bridge = bridge.clone();
+                async move {
+                    while let Some(incoming) = ep.accept().await {
+                        let bridge = bridge.clone();
+                        tokio::spawn(async move {
+                            if let Ok(conn) = incoming.await {
+                                let _ = serve(conn, bridge).await;
+                            }
+                        });
+                    }
                 }
             }))
             .await;
@@ -68,24 +81,26 @@ pub fn start(l: &'static Listener, cache: Arc<tls::Certificates>) -> Result<()> 
     });
     Ok(())
 }
-async fn serve(conn: quinn::Connection, l: &'static Listener) -> Result<()> {
-    let sni = conn
+async fn serve(conn: quinn::Connection, bridge: Arc<Path>) -> Result<()> {
+    let sni: Arc<str> = conn
         .handshake_data()
         .context("missing TLS handshake")?
         .downcast::<quinn::crypto::rustls::HandshakeData>()
         .ok()
         .and_then(|d| d.server_name)
-        .context("missing SNI")?;
+        .context("missing SNI")?
+        .into();
     let mut h3 = h3::server::builder()
         .max_field_section_size(32768)
         .build(h3_quinn::Connection::new(conn.clone()))
         .await?;
     while let Some(req) = h3.accept().await? {
         let name = sni.clone();
+        let bridge = bridge.clone();
         let peer = conn.remote_address().ip();
         tokio::spawn(async move {
             if let Ok((req, stream)) = req.resolve_request().await {
-                let _ = forward(req, stream, l, &name, peer).await;
+                let _ = forward(req, stream, &bridge, &name, peer).await;
             }
         });
     }
@@ -94,7 +109,7 @@ async fn serve(conn: quinn::Connection, l: &'static Listener) -> Result<()> {
 async fn forward(
     req: http::Request<()>,
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    l: &Listener,
+    bridge: &Path,
     sni: &str,
     peer: std::net::IpAddr,
 ) -> Result<()> {
@@ -137,7 +152,7 @@ async fn forward(
     };
     let input = http_body_util::StreamBody::new(input);
     let (mut client, connection) = hyper::client::conn::http1::handshake(
-        hyper_util::rt::TokioIo::new(tokio::net::UnixStream::connect(socket(l)).await?),
+        hyper_util::rt::TokioIo::new(tokio::net::UnixStream::connect(bridge).await?),
     )
     .await?;
     tokio::spawn(async move {

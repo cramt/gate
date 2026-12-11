@@ -13,6 +13,29 @@ def get(path, headers=None, host="app.test"):
     return c, r
 
 
+# The same alias names different canonical hosts on two disjoint listeners.
+for port, canonical, advertisement in [
+    (9443, "legacy.test:9443", 'h3=":9443"; ma=86400'),
+    (9446, "alternate.test:9446", None),
+]:
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as tcp:
+        with ctx.wrap_socket(tcp, server_hostname="alias.test") as tls:
+            tls.sendall(f"GET /x HTTP/1.1\r\nHost: alias.test:{port}\r\nConnection: close\r\n\r\n".encode())
+            response = http.client.HTTPResponse(tls)
+            response.begin()
+            assert response.status == 308
+            assert response.getheader("Location") == f"https://{canonical}/x"
+            assert response.getheader("Alt-Svc") == advertisement
+
+# The canonical authority can use a different port than the TCP socket.
+# Exercise both a local reply and an upstream response on that listener.
+for path, status in [("/api", 401), ("/strip/inspect", 200)]:
+    c = http.client.HTTPSConnection("app.test", 9446, context=ctx, timeout=5)
+    c.request("GET", path, headers={"Host": "APP.TEST:9443"})
+    r = c.getresponse()
+    assert r.status == status and r.getheader("Alt-Svc") is None
+    c.close()
+
 # A fresh handshake must consult the certificate resolver even after rotation.
 for version in [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3]:
     client = ssl.create_default_context(cafile="/run/fixture/ca.pem")

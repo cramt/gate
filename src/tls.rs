@@ -1,4 +1,8 @@
-use crate::{model::*, site::SITE};
+use crate::{
+    model::*,
+    routing::{BoundHost, ListenerHosts},
+    site::SITE,
+};
 use anyhow::{ensure, Result};
 use async_trait::async_trait;
 use pingora::{listeners::TlsAccept, protocols::tls::TlsRef};
@@ -164,18 +168,26 @@ pub fn command(cmd: u8) -> Result<()> {
     );
     Ok(())
 }
-pub struct Handshake;
+pub fn negotiated(s: &pingora::proxy::Session) -> Option<&BoundHost> {
+    s.digest()?
+        .ssl_digest
+        .as_ref()?
+        .extension
+        .get::<BoundHost>()
+}
+
+pub struct Handshake(pub Arc<ListenerHosts>);
 #[async_trait]
 impl TlsAccept for Handshake {
     async fn handshake_complete_callback(
         &self,
         tls: &TlsRef,
     ) -> Option<Arc<dyn Any + Send + Sync>> {
-        Some(Arc::new(tls.server_name()?.to_ascii_lowercase()))
+        Some(Arc::new(self.0.find(tls.server_name()?)?.clone()))
     }
 }
 
-pub struct Resolver(pub Arc<Certificates>, pub Text);
+pub struct Resolver(pub Arc<Certificates>, pub Arc<ListenerHosts>);
 impl std::fmt::Debug for Resolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Gate SNI resolver")
@@ -186,12 +198,7 @@ impl rustls::server::ResolvesServerCert for Resolver {
         &self,
         hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let name = hello.server_name()?;
-        let h = SITE.hosts.iter().find(|h| {
-            h.listeners.contains(&self.1)
-                && (h.name.eq_ignore_ascii_case(name)
-                    || h.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
-        })?;
+        let h = self.1.find(hello.server_name()?)?.host;
         let pairs = self.0.pairs.read().ok()?;
         let p = pairs.get(h.name)?;
         let now = UnixTime::now().as_secs() as i64;
