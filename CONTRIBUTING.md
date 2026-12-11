@@ -19,6 +19,7 @@ For a quicker iteration, build a single check, for example
 | `service` | Shared workers, listener isolation, shutdown and bind failure recovery, routing, network restrictions and upstream forwarding |
 | `login` | Browser login, policy enforcement, restart, TLS resumption, concurrent aliases, file ranges and caching, streaming and upload limits over HTTP/1.1, HTTP/2 and HTTP/3 |
 | `dns01` | Wildcard issuance, renewal with an open connection and recovery from an invalid replacement |
+| `tailscale` | Certificate fetch from a stand-in tailscaled as the Gate user, HTTPS and HTTP/3, and rotation without a restart |
 
 The VM tests use local fixtures. No production certificates, DNS credentials or
 identity provider accounts are needed. Nix can reuse successful check outputs

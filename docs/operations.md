@@ -38,6 +38,25 @@ Register `https://login.example.net/oauth2/callback` with the provider. The call
 
 To retain an existing OAuth2 Proxy deployment, define a policy with `forwardAuth.checkUrl` pointing at its internal auth endpoint and `forwardAuth.loginPath` pointing at the local sign-in route. An optional `forwardAuth.unixSocket` selects a Unix transport. A 2xx check admits the request. A 401 starts login on eligible routes and a 403 denies access. `legacyIdentityHeaders` enables the user/email headers for applications that consume them. A protected route can set `passAuthorization = true` when an authenticated application also expects its own authorization header. The auth check itself receives the session cookies. Grant socket access via `services.gate.supplementaryGroups`.
 
+## Tailscale certificates
+
+A host on a tailnet can serve the certificate that tailscaled issues for its MagicDNS name. Enable HTTPS certificates for the tailnet in the Tailscale admin console, then select `tls.tailscale` in place of `tls.useACMEHost`.
+
+```nix
+{
+  services.tailscale.enable = true;
+  services.gate.virtualHosts."web.tailnet-name.ts.net" = {
+    publicOrigin = "https://web.tailnet-name.ts.net";
+    listeners = [ "https" ];
+    access = "public";
+    tls.tailscale = true;
+    locations."/".proxyTo = "dashboard";
+  };
+}
+```
+
+The module sets `services.tailscale.permitCertUid = "gate"` and adds `gate-tailscale-certs.service`. The service runs `tailscale cert` as the Gate user at boot and daily from a timer, writes the pair below `/var/lib/gate-tailscale/<host>/` and reloads Gate. tailscaled renews the certificate itself, and Gate keeps the previous verified pair if a reload rejects the new one. The service retries every 30 seconds until tailscaled can issue the certificate, so HTTPS on this host becomes available after tailscaled connects. The hostname must end in `.ts.net` and cannot have aliases, because tailscaled issues certificates only for the node's own name. A host uses one certificate source, so evaluation fails if it also sets `tls.useACMEHost` or `tls.files`.
+
 ## Routing and qualification
 
 Literal exact routes take precedence, followed by the ordered `virtualHosts.<host>.patterns` regex list and then the longest segment-prefix. Regex routes support capture expansion in rewrites, redirects and file paths. File serving uses Linux directory-relative opens and supports byte ranges. Input identity headers and Gate cookies are stripped before application forwarding.
@@ -58,4 +77,4 @@ The [design specification](../DESIGN.md) covers compilation, routing, authentica
 
 Publish a new system generation for routing or authorization changes. Use a certificate reload for renewal. On first boot a TLS host becomes available once its certificate validates. A failed renewal retains the last verified pair until expiry. HTTP is available independently of certificate issuance. A service restart interrupts connections and persistent native sessions remain available for subsequent requests.
 
-The renderer test compiles a synthetic site and checks the values Rust receives. The service test exercises route precedence and the compiled module with a real upstream. The login test runs a local OpenID Provider and Chromium, then exercises restart, policy enforcement, OAuth2 Proxy compatibility, signed ranges, WebSocket, streaming and HTTP/3 uploads. The DNS test uses the Pebble ACME CA, a DNS challenge server and the NixOS ACME unit to renew a wildcard certificate while a TCP client keeps its connection.
+The renderer test compiles a synthetic site and checks the values Rust receives. The service test exercises route precedence and the compiled module with a real upstream. The login test runs a local OpenID Provider and Chromium, then exercises restart, policy enforcement, OAuth2 Proxy compatibility, signed ranges, WebSocket, streaming and HTTP/3 uploads. The DNS test uses the Pebble ACME CA, a DNS challenge server and the NixOS ACME unit to renew a wildcard certificate while a TCP client keeps its connection. The Tailscale test replaces tailscaled with a local stand-in for its certificate endpoint, then checks the Gate user's fetch, HTTPS over each protocol and rotation without a restart.

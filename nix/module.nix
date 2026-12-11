@@ -97,6 +97,9 @@ let
   };
   hosts = builtins.attrValues cfg.virtualHosts;
   acme = config.security.acme.certs;
+  # tailscaled issues certificates only for the node's own MagicDNS names.
+  tailscaleHosts = builtins.attrNames (lib.filterAttrs (_: h: h.tls.tailscale) cfg.virtualHosts);
+  tailscaleCertDirectory = name: "/var/lib/gate-tailscale/${name}";
   used = h: r: if r.access == null then h.access else r.access;
   rule = assertion: message: {
     inherit assertion;
@@ -162,9 +165,10 @@ let
     let
       tls = builtins.any (l: (cfg.listeners.${l}.protocol or "") == "https") h.listeners;
       http = builtins.any (l: (cfg.listeners.${l}.protocol or "") == "http") h.listeners;
-      sources = builtins.filter (x: x != null) [
+      sources = builtins.filter (x: x != null && x != false) [
         h.tls.files
         h.tls.useACMEHost
+        h.tls.tailscale
       ];
       ps = map (r: used h r) ((builtins.attrValues h.locations) ++ h.patterns);
       providers = lib.unique (
@@ -191,6 +195,10 @@ let
       (rule (
         h.tls.useACMEHost == null || builtins.hasAttr h.tls.useACMEHost acme
       ) "virtualHosts.${n}.tls.useACMEHost references unknown certificate")
+      (rule (
+        !h.tls.tailscale
+        || (config.services.tailscale.enable && lib.hasSuffix ".ts.net" n && h.serverAliases == [ ])
+      ) "virtualHosts.${n}.tls.tailscale requires services.tailscale.enable, a .ts.net hostname and no aliases")
       (rule (
         allowedPolicy h.access && builtins.length providers <= 1
       ) "virtualHosts.${n}.access invalid or mixes providers")
@@ -313,7 +321,7 @@ let
       throw (lib.concatStringsSep "\n" failures)
     else
       import ./render.nix {
-        inherit lib pkgs cfg;
+        inherit lib pkgs cfg tailscaleCertDirectory;
         certs = acme;
       };
   package = pkgs.callPackage ./package.nix { inherit site gateCrane; };
@@ -396,12 +404,13 @@ in
             307
             308
           ]) 308 "Status code for canonical host and HTTP-to-HTTPS redirects.";
-          tls.useACMEHost = optionalText "Name of a certificate in security.acme.certs. Choose either this option or tls.files for HTTPS.";
+          tls.useACMEHost = optionalText "Name of a certificate in security.acme.certs. Choose one of this option, tls.files or tls.tailscale for HTTPS.";
           tls.files = opt (types.nullOr (sub {
             fullchainFile = req types.str "PEM file containing the leaf certificate followed by its intermediate certificates.";
             keyFile = req privatePath "Absolute path outside the Nix store to the matching PEM private key.";
             readGroup = optionalText "Group that grants the Gate service read access to the certificate and private key.";
           })) null "Explicit certificate and key files for HTTPS when using an external certificate manager.";
+          tls.tailscale = flag "Fetch this host's certificate from the local tailscaled. The hostname must be the node's MagicDNS name under ts.net, and services.tailscale.enable must be set.";
           tls.trustBundleFile = text "PEM trust roots for validating this host's certificate at load time. Empty uses system roots.";
           locations = collection routeOpts "Routes keyed by literal path. Gate tries exact matches, then patterns, then the longest matching segment prefix.";
           patterns =
@@ -516,6 +525,48 @@ in
         PrivateTmp = true;
         CapabilityBoundingSet = lib.optional lowPorts "CAP_NET_BIND_SERVICE";
         AmbientCapabilities = lib.optional lowPorts "CAP_NET_BIND_SERVICE";
+      };
+    };
+    # tailscaled renews its cached certificate itself; this unit copies the current pair out.
+    services.tailscale.permitCertUid = mkIf (tailscaleHosts != [ ]) "gate";
+    systemd.services.gate-tailscale-certs = mkIf (tailscaleHosts != [ ]) {
+      description = "Fetch Gate certificates from tailscaled";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "tailscaled.service" ];
+      after = [ "tailscaled.service" ];
+      # tailscaled may still be connecting at boot, so keep retrying.
+      startLimitIntervalSec = 0;
+      serviceConfig = {
+        Type = "oneshot";
+        User = "gate";
+        Group = "gate";
+        StateDirectory = map (n: lib.removePrefix "/var/lib/" (tailscaleCertDirectory n)) tailscaleHosts;
+        StateDirectoryMode = "0700";
+        UMask = "0077";
+        ExecStart = map (
+          n:
+          let
+            dir = tailscaleCertDirectory n;
+          in
+          "${lib.getExe config.services.tailscale.package} cert --cert-file ${dir}/fullchain.pem --key-file ${dir}/key.pem ${n}"
+        ) tailscaleHosts;
+        # Gate keeps the previous pair if the reload rejects the new one.
+        ExecStartPost = "-+${config.systemd.package}/bin/systemctl try-reload-or-restart gate.service";
+        Restart = "on-failure";
+        RestartSec = 30;
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+      };
+    };
+    systemd.timers.gate-tailscale-certs = mkIf (tailscaleHosts != [ ]) {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "daily";
+        RandomizedDelaySec = "1h";
+        Persistent = true;
       };
     };
   };

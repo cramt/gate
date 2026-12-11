@@ -3,6 +3,7 @@
   pkgs,
   cfg,
   certs,
+  tailscaleCertDirectory,
 }:
 let
   rust = import ./rust.nix { inherit lib; };
@@ -91,19 +92,19 @@ let
       endpoints = array (map endpoint u.endpoints);
     };
   certificate =
-    tls:
+    name: tls:
     let
+      directory = dir: {
+        fullchainFile = "${dir}/fullchain.pem";
+        keyFile = "${dir}/key.pem";
+      };
       source =
-        if tls.useACMEHost == null then
-          tls.files
+        if tls.useACMEHost != null then
+          directory certs.${tls.useACMEHost}.directory
+        else if tls.tailscale then
+          directory (tailscaleCertDirectory name)
         else
-          let
-            dir = certs.${tls.useACMEHost}.directory;
-          in
-          {
-            fullchainFile = "${dir}/fullchain.pem";
-            keyFile = "${dir}/key.pem";
-          };
+          tls.files;
       fields = {
         chain = quote source.fullchainFile;
         key = quote source.keyFile;
@@ -181,7 +182,7 @@ let
       redirect_http = boolToString h.forceSSL;
       redirect_unsafe = boolToString h.redirectUnsafeMethods;
       redirect_status = toString h.httpRedirectStatus;
-      certificate = certificate h.tls;
+      certificate = certificate name h.tls;
       routes = "crate::index::routes!(${routes})";
     };
   provider =

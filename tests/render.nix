@@ -94,7 +94,30 @@ let
       };
     }
     { services.gate.accessPolicies.empty.forwardAuth.checkUrl = ""; }
+    # A host takes its certificate from exactly one source.
+    {
+      services.tailscale.enable = true;
+      services.gate.virtualHosts."render.test".tls.tailscale = true;
+    }
+    (tailnetHost "node.tailnet.ts.net" { })
+    (tailnetHost "node.example.test" { services.tailscale.enable = true; })
+    (tailnetHost "node.tailnet.ts.net" {
+      services.tailscale.enable = true;
+      services.gate.virtualHosts."node.tailnet.ts.net".serverAliases = [ "other.tailnet.ts.net" ];
+    })
   ];
+  tailnetHost =
+    name: extra:
+    lib.recursiveUpdate {
+      services.gate.virtualHosts.${name} = {
+        publicOrigin = "https://${name}:8443";
+        listeners = [ "edge" ];
+        access = "public";
+        tls.tailscale = true;
+        locations."/".returnStatus = 204;
+      };
+    } extra;
+  tailnet = evaluate (tailnetHost "node.tailnet.ts.net" { services.tailscale.enable = true; });
   generated = sourceFor { };
   test = pkgs.writeText "render-test.rs" ''
     #[allow(dead_code)]
@@ -147,6 +170,10 @@ assert builtins.all (
   lib.assertMsg (!(builtins.tryEval (sourceFor extra).drvPath).success)
     "Gate accepted an invalid declaration: ${builtins.toJSON extra}"
 ) invalid;
+assert tailnet.config.services.tailscale.permitCertUid == "gate";
+assert lib.hasInfix "/var/lib/gate-tailscale/node.tailnet.ts.net/fullchain.pem" (
+  builtins.readFile tailnet.config.system.build.gateSource
+);
 assert !(builtins.tryEval (rust.string "line\nbreak")).success;
 assert builtins.getContext (rust.string (toString asset)) == builtins.getContext (toString asset);
 pkgs.runCommandCC "gate-render" { nativeBuildInputs = [ pkgs.rustc ]; } ''

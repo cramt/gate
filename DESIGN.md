@@ -60,7 +60,7 @@ Provider discovery and signing-key retrieval share a five-minute cache per confi
 
 A deployment can instead retain an existing OAuth2 Proxy and its cookies through a forward-auth policy. The check endpoint is a trusted backend. An unsuccessful check cannot authorize an upstream request. Backend listeners accepting identity headers must be reachable only through the proxy or a separately trusted path.
 
-ACME account state, DNS provider credentials and renewal belong to nixpkgs. Gate reads the resulting chain and private key with the certificate's configured group. The renewal hook asks Gate to validate and publish the replacement. TCP and QUIC select from the same in-memory certificate set. A malformed replacement leaves the previous verified pair available through its validity period. The process also reconciles files every minute.
+ACME account state, DNS provider credentials and renewal belong to nixpkgs. For a `ts.net` host, tailscaled owns issuance and renewal, and a timer copies its current pair into Gate's certificate directory before the same reload. Gate reads the resulting chain and private key with the certificate's configured group. The renewal hook asks Gate to validate and publish the replacement. TCP and QUIC select from the same in-memory certificate set. A malformed replacement leaves the previous verified pair available through its validity period. The process also reconciles files every minute.
 
 OIDC client secrets and signed-link keys enter via systemd credentials. Certificate keys, credential contents, transient login codes and session database contents are outside the compiled site. Certificate and credential paths are part of it.
 

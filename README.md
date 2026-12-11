@@ -172,6 +172,8 @@ NixOS handles DNS-01 issuance and renewal through `security.acme`. Once
 the first certificate is ready, Gate can serve HTTPS. On renewal, the
 `reloadServices` hook asks Gate to verify the new certificate and key and
 load them for both TCP and QUIC. Existing connections stay open.
+On a tailnet host, `tls.tailscale = true` serves the certificate that
+tailscaled issues for the node's `ts.net` name through the same reload path.
 
 Changing routes or policies restarts `gate.service` with the new binary on
 the next system switch.
