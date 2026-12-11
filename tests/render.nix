@@ -7,6 +7,7 @@ let
   host = {
     publicOrigin = "https://render.test:8443";
     listeners = [ "edge" ];
+    serverAliases = [ "z.test" "alias.test" ];
     access = "native";
     tls.files = {
       fullchainFile = "/run/example/chain";
@@ -16,9 +17,13 @@ let
       root = toString asset;
       relative = literal;
     };
-    locations."/proxy".proxyTo = ''pool "A"'';
+    locations."/proxy" = {
+      proxyTo = ''pool "A"'';
+      clientNetworks = [ "::1/128" "127.0.0.0/8" ];
+    };
     locations."/status" = {
       match = "exact";
+      access = "public";
       returnStatus = 204;
     };
     patterns = [
@@ -48,10 +53,12 @@ let
             };
             virtualHosts."render.test" = host;
             upstreams."pool \"A\"".endpoints = [ { unix = "/run/example/socket"; } ];
+            upstreams.first.endpoints = [ { unix = "/run/example/other"; } ];
             oidc.providers.external = {
               issuer = "https://issuer.test";
               clientId = "gate";
               clientSecretFile = "/run/example/client-secret";
+              sharedCallback = { host = "render.test"; path = "/login"; };
             };
             accessPolicies.native.provider = "external";
             accessPolicies.other.forwardAuth.checkUrl = "http://127.0.0.1:8080/check";
@@ -81,16 +88,33 @@ let
     #[allow(dead_code)]
     #[path = "${../src/model.rs}"]
     mod model;
+    #[path = "${../src/index.rs}"]
+    mod index;
     #[path = "${generated}"]
     mod site;
     use model::{Action, AuthBackend, RouteMatch};
     fn main() {
         let site = &site::SITE;
-        let routes = site.hosts[0].routes;
+        let host = &site.hosts[0];
+        let routes = host.routes.all;
+        let names = site.listeners[0].names;
+        assert_eq!(names.iter().map(|p| p.0).collect::<Vec<_>>(), ["alias.test", "render.test", "z.test"]);
+        assert!(names.iter().all(|(_, id)| site.hosts[id.0].name == host.name));
+        let (callback, provider) = host.callbacks[0];
+        assert_eq!(callback, "/login");
+        assert_eq!(site.providers[provider.0].name, "external");
         let Action::File(ref file) = routes[0].action else { panic!("file action") };
         assert_eq!(file.relative.as_bytes(), include_bytes!("${pkgs.writeText "value" literal}"));
         assert_eq!(std::fs::read_to_string(std::path::Path::new(file.root).join("example.txt")).unwrap(), "rendered file root");
-        assert!(matches!(routes[1].action, Action::Proxy { pool, .. } if pool == r#"pool "A""#));
+        assert!(matches!(routes[1].action, Action::Proxy { pool, .. } if site.pools[pool.0].name == r#"pool "A""#));
+        assert_eq!(site.networks[routes[1].networks[0].0], "::1/128");
+        assert_eq!(site.networks[routes[1].networks[1].0], "127.0.0.0/8");
+        assert_eq!(site.policies[routes[1].policy.unwrap().0].name, "native");
+        assert!(routes[2].policy.is_none());
+        let index::Hit::Prefix(id) = host.routes.lookup("/proxy/a") else { panic!("prefix") };
+        assert_eq!(host.routes.route(id).path, "/proxy");
+        assert!(matches!(host.routes.lookup("/status"), index::Hit::Exact(_)));
+        assert_eq!(host.routes.lookup("/status/x"), index::Hit::Miss);
         assert_eq!(routes[1].matcher, RouteMatch::Prefix);
         assert!(matches!(routes[2].action, Action::Return(204)));
         assert_eq!(routes[2].matcher, RouteMatch::Exact);
@@ -98,7 +122,7 @@ let
         assert_eq!(routes[3].path, r"^/a/(\d+)$");
         assert!(matches!(routes[3].action, Action::Redirect { target: "/one/$1", .. }));
         assert!(matches!(routes[4].action, Action::Redirect { target: "/two/{path}", .. }));
-        assert!(matches!(site.policies[0].backend, AuthBackend::Oidc("external")));
+        assert!(matches!(site.policies[0].backend, AuthBackend::Oidc(id) if site.providers[id.0].name == "external"));
         assert!(matches!(site.policies[1].backend, AuthBackend::Forward { .. }));
     }
   '';

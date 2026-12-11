@@ -5,4 +5,5 @@ pub static SITE: Site = Site {
     pools: &[],
     providers: &[],
     policies: &[],
+    networks: &[],
 };

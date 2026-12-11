@@ -21,6 +21,7 @@ let
     inherit src;
     pname = "gate";
     version = "0.1.0";
+    CARGO_PROFILE = "release";
     nativeBuildInputs = [
       pkg-config
       cmake

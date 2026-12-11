@@ -1,5 +1,6 @@
 use crate::{
     auth::{self, Auth, Identity},
+    index::RouteId,
     model::*,
     routing::ListenerHosts,
     site::SITE,
@@ -60,9 +61,9 @@ impl Balancer {
 }
 #[derive(Default)]
 pub struct Context {
-    host: Option<Text>,
-    route: Option<&'static Route>,
-    pool_index: Option<usize>,
+    host: Option<HostId>,
+    route: Option<RouteId>,
+    pool: Option<PoolId>,
     endpoint: Option<&'static Endpoint>,
     addresses: Option<VecDeque<SocketAddr>>,
     authority: String,
@@ -75,6 +76,12 @@ pub struct Context {
     protected: bool,
     ws: bool,
 }
+impl Context {
+    fn route(&self) -> Option<&'static Route> {
+        Some(SITE.hosts[self.host?.0].routes.route(self.route?))
+    }
+}
+
 fn invalid() -> Box<pingora::Error> {
     pingora::Error::new(ErrorType::HTTPStatus(400))
 }
@@ -282,8 +289,8 @@ impl ProxyHttp for Gateway {
         format!(
             "listener={} host={} route={}",
             self.listener.name,
-            ctx.host.unwrap_or("-"),
-            ctx.route.map_or("-", |r| r.path)
+            ctx.host.map_or("-", |id| SITE.hosts[id.0].name),
+            ctx.route().map_or("-", |r| r.path)
         )
     }
     async fn logging(&self, session: &mut Session, _: Option<&pingora::Error>, ctx: &mut Context) {
@@ -330,7 +337,7 @@ impl ProxyHttp for Gateway {
             return reply(s, 421, &[], "").await;
         };
         let h = bound.host;
-        ctx.host = Some(h.name);
+        ctx.host = Some(bound.id);
         let redirect_http = !self.listener.https && h.redirect_http;
         let port = match authority.port_u16() {
             Some(port) => port,
@@ -371,8 +378,9 @@ impl ProxyHttp for Gateway {
                 reply(s, 403, &[], "").await
             };
         }
-        let routes = &self.rules.routing.hosts[h.name];
-        if let Some(&p) = routes.callbacks.get(path.as_str()) {
+        let routes = &self.rules.routing.hosts[bound.id.0];
+        if let Some(provider) = h.callback(&path) {
+            let p = &SITE.providers[provider.0];
             if req.method != "GET" {
                 return reply(s, 405, &[("allow", "GET")], "").await;
             }
@@ -393,10 +401,11 @@ impl ProxyHttp for Gateway {
                 None => reply(s, 404, &[], "").await,
             };
         }
-        let Some((r, caps)) = routes.select(&path) else {
+        let Some((route, caps)) = routes.select(&path) else {
             return reply(s, 404, &[], "").await;
         };
-        ctx.route = Some(r);
+        ctx.route = Some(route);
+        let r = h.routes.route(route);
         let peer = if self.bridge {
             headers
                 .get("x-gate-peer")
@@ -440,9 +449,9 @@ impl ProxyHttp for Gateway {
         {
             return reply(s, 400, &[], "").await;
         }
-        if r.policy != "public" {
+        if let Some(id) = r.policy {
             ctx.protected = true;
-            let policy = self.rules.routing.policies[r.policy];
+            let policy = &SITE.policies[id.0];
             match policy.backend {
                 AuthBackend::Forward { login, .. } => {
                     let url = format!("{}{path}{suffix}", h.origin);
@@ -521,7 +530,7 @@ impl ProxyHttp for Gateway {
                     }
                 }
                 AuthBackend::Oidc(provider) => {
-                    let p = self.rules.routing.providers[provider];
+                    let p = &SITE.providers[provider.0];
                     let sid = one_cookie(headers, auth::SID);
                     let me = match self
                         .auth
@@ -612,7 +621,7 @@ impl ProxyHttp for Gateway {
         ctx.target = format!("{rewritten}{suffix}");
         ctx.authority = authority.to_string();
         ctx.port = port;
-        ctx.pool_index = Some(self.rules.routing.pools[pool]);
+        ctx.pool = Some(pool);
         Ok(false)
     }
     async fn request_body_filter(
@@ -622,19 +631,19 @@ impl ProxyHttp for Gateway {
         _: bool,
         ctx: &mut Context,
     ) -> Result<()> {
+        let Some(limit) = ctx.route().map(|r| r.max_body).filter(|&n| n != 0) else {
+            return Ok(());
+        };
         ctx.body = ctx
             .body
             .saturating_add(chunk.as_ref().map_or(0, |b| b.len() as u64));
-        if ctx
-            .route
-            .is_some_and(|r| r.max_body > 0 && ctx.body > r.max_body)
-        {
+        if ctx.body > limit {
             return Err(pingora::Error::new(ErrorType::HTTPStatus(413)));
         }
         Ok(())
     }
     async fn upstream_peer(&self, _: &mut Session, ctx: &mut Context) -> Result<Box<HttpPeer>> {
-        let index = ctx.pool_index.ok_or_else(invalid)?;
+        let index = ctx.pool.ok_or_else(invalid)?.0;
         let u = &SITE.pools[index];
         let endpoint = ctx
             .endpoint
@@ -757,7 +766,7 @@ impl ProxyHttp for Gateway {
         if !app_cookies.is_empty() {
             req.insert_header("cookie", app_cookies)?
         }
-        if ctx.protected && !ctx.route.is_some_and(|r| r.pass_authorization) {
+        if ctx.protected && !ctx.route().is_some_and(|r| r.pass_authorization) {
             req.remove_header("authorization");
         }
         if let Some(user) = &ctx.user {
@@ -806,7 +815,7 @@ impl ProxyHttp for Gateway {
         req.insert_header("x-forwarded-host", ctx.authority.as_str())?;
         req.insert_header("x-forwarded-port", ctx.port.to_string())?;
         req.insert_header("x-forwarded-server", self.rules.hostname.clone())?;
-        let authority = SITE.pools[ctx.pool_index.ok_or_else(invalid)?].authority;
+        let authority = SITE.pools[ctx.pool.ok_or_else(invalid)?.0].authority;
         req.insert_header(
             "host",
             if authority.is_empty() {
@@ -815,7 +824,7 @@ impl ProxyHttp for Gateway {
                 authority
             },
         )?;
-        if let Some(r) = ctx.route {
+        if let Some(r) = ctx.route() {
             for &k in r.drop_headers {
                 req.remove_header(k);
             }
@@ -852,7 +861,7 @@ impl ProxyHttp for Gateway {
             .collect();
         h.remove_header("set-cookie");
         for v in cookies {
-            if ctx.route.is_some_and(|r| r.strict_cookies) {
+            if ctx.route().is_some_and(|r| r.strict_cookies) {
                 let v = v.to_str().map_err(|_| invalid())?;
                 let mut fields = v.split(';');
                 let mut out = fields.next().unwrap_or("").to_string();
@@ -879,7 +888,7 @@ impl ProxyHttp for Gateway {
         for cookie in &ctx.auth_cookies {
             h.append_header("set-cookie", cookie.clone())?;
         }
-        if let Some(r) = ctx.route {
+        if let Some(r) = ctx.route() {
             for &(k, v) in r.res_headers {
                 h.insert_header(k, v)?;
             }

@@ -56,7 +56,7 @@ impl Rules {
             }
         }
         for h in SITE.hosts {
-            for r in h.routes {
+            for r in h.routes.all {
                 if !r.signed.is_empty() && !v.secrets.contains_key(r.signed) {
                     let dir = std::env::var_os("CREDENTIALS_DIRECTORY")
                         .context("missing signing credential")?;

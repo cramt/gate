@@ -12,9 +12,9 @@ For a quicker iteration, build a single check, for example
 
 | Check | What it exercises |
 | --- | --- |
-| `gate` | Release build and Rust unit tests, including session persistence and upstream selection |
-| `render` | Nix option descriptions, invalid declarations and generated Rust values |
-| `service` | systemd startup, routing precedence and upstream forwarding |
+| `gate` | Release build and Rust unit tests, including radix tree comparisons against a linear matcher, session persistence and upstream selection |
+| `render` | Nix option descriptions, invalid declarations, generated Rust values and typed references |
+| `service` | systemd startup, routing precedence, network restrictions, regex-only hosts and upstream forwarding |
 | `login` | Browser login, policy enforcement, restart, TLS resumption, streaming and HTTP/3 |
 | `dns01` | Wildcard issuance, renewal with an open connection and recovery from an invalid replacement |
 

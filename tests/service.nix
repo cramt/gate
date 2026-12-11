@@ -23,6 +23,8 @@ pkgs.testers.runNixOSTest {
         access = "public";
         locations."/".proxyTo = "app";
         locations."/docs" = { returnStatus = 410; };
+        locations."/docs/api" = { returnStatus = 400; };
+        locations."/docs/api/" = { returnStatus = 409; };
         locations."/docs/pages/" = {
           returnStatus = 418;
           excludePrefix = [ "/docs/pages/raw" ];
@@ -40,7 +42,18 @@ pkgs.testers.runNixOSTest {
         locations."/health" = {
           match = "exact";
           returnStatus = 204;
+          clientNetworks = [ "127.0.0.0/8" ];
         };
+        locations."/other-network" = {
+          clientNetworks = [ "192.0.2.0/24" ];
+          returnStatus = 204;
+        };
+      };
+      virtualHosts."patterns.test" = {
+        publicOrigin = "http://patterns.test:8099";
+        listeners = [ "test" ];
+        access = "public";
+        patterns = [ { regex = "^/only$"; returnStatus = 204; } ];
       };
     };
     systemd.services.backend = {
@@ -60,10 +73,15 @@ pkgs.testers.runNixOSTest {
     for path, expected in [
         ("/docs", "410"), ("/docs/pages/item", "418"), ("/docs/pages", "410"),
         ("/docs/pages/raw/item", "410"), ("/docs-extra", "404"),
+        ("/docs/api", "400"), ("/docs/api/", "409"), ("/docs/api/item", "409"),
+        ("/docs/apiary", "410"), ("/other-network", "403"),
         ("/docs/special/fixed", "204"), ("/docs/special/123", "409"),
     ]:
         assert edge.succeed(base + path + " -o /dev/null -w '%{http_code}'") == expected, path
     assert edge.succeed(base + "/docs/special/pass -o /dev/null -w '%{redirect_url}'") == "http://edge.test:8099/first/pass"
+    patterns = "curl -sS -H 'Host: PATTERNS.test:8099' -o /dev/null -w '%{http_code}' http://127.0.0.1:8099"
+    assert edge.succeed(patterns + "/only") == "204"
+    assert edge.succeed(patterns + "/health") == "404"
     edge.succeed("systemctl reload gate")
   '';
 }

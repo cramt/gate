@@ -1,27 +1,39 @@
-// Immutable lookup tables built from the generated site before the listeners start.
-use crate::model::{AuthBackend, Host, Listener, Policy, Provider, Route, RouteMatch, Site, Text};
+// The generated site owns the indexes. Only parsed values such as HTTP
+// headers, regexes and IP networks need runtime storage.
+use crate::{
+    index::{Hit, RouteId, Routes},
+    model::{AuthBackend, Host, HostId, Listener, Provider, Route, RouteMatch, Site, Text},
+};
 use anyhow::{ensure, Context, Result};
 use http::HeaderValue;
 use regex::{Captures, Regex};
-use std::{cmp::Reverse, collections::HashMap, net::IpAddr};
+use std::net::IpAddr;
 
 #[derive(Clone)]
 pub struct BoundHost {
     pub name: Text,
+    pub id: HostId,
     pub host: &'static Host,
     pub public_port: u16,
     pub alt_svc: Option<HeaderValue>,
 }
 
-pub struct ListenerHosts(HashMap<Text, BoundHost>);
+pub struct ListenerHosts {
+    names: &'static [(Text, HostId)],
+    resolved: Box<[BoundHost]>,
+}
 
 impl ListenerHosts {
     pub fn new(listener: &Listener, hosts: &'static [Host]) -> Result<Self> {
-        let mut names = HashMap::new();
-        for host in hosts
-            .iter()
-            .filter(|h| h.listeners.contains(&listener.name))
-        {
+        let names = listener.names;
+        ensure!(
+            names.windows(2).all(|w| w[0].0 < w[1].0),
+            "unsorted or duplicate names on {}",
+            listener.name
+        );
+        let mut resolved = Vec::with_capacity(names.len());
+        for &(name, id) in names {
+            let host = &hosts[id.0];
             let port = url::Url::parse(host.origin)
                 .with_context(|| format!("invalid public origin for {}", host.name))?
                 .port_or_known_default()
@@ -31,97 +43,64 @@ impl ListenerHosts {
             } else {
                 None
             };
-            for name in std::iter::once(host.name).chain(host.aliases.iter().copied()) {
-                let entry = BoundHost {
-                    name,
-                    host,
-                    public_port: port,
-                    alt_svc: alt_svc.clone(),
-                };
-                ensure!(
-                    names.insert(name, entry).is_none(),
-                    "duplicate hostname {name} on {}",
-                    listener.name
-                );
-            }
+            resolved.push(BoundHost {
+                name,
+                id,
+                host,
+                public_port: port,
+                alt_svc,
+            });
         }
-        Ok(Self(names))
+        Ok(Self {
+            names,
+            resolved: resolved.into_boxed_slice(),
+        })
     }
 
     pub fn find(&self, name: &str) -> Option<&BoundHost> {
-        if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.0.get(name.to_ascii_lowercase().as_str())
+        let lower;
+        let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            lower = name.to_ascii_lowercase();
+            lower.as_str()
         } else {
-            self.0.get(name)
-        }
+            name
+        };
+        let i = self
+            .names
+            .binary_search_by_key(&key, |&(name, _)| name)
+            .ok()?;
+        Some(&self.resolved[i])
     }
 }
 
 pub struct Routing {
-    pub hosts: HashMap<Text, RouteTable>,
-    pub pools: HashMap<Text, usize>,
-    pub policies: HashMap<Text, &'static Policy>,
-    pub providers: HashMap<Text, &'static Provider>,
-    networks: HashMap<Text, ipnet::IpNet>,
+    pub hosts: Box<[RouteTable]>,
+    networks: Box<[ipnet::IpNet]>,
 }
 
 impl Routing {
     pub fn new(site: &'static Site) -> Result<Self> {
-        let mut routing = Self {
-            hosts: HashMap::new(),
-            pools: site
-                .pools
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p.name, i))
-                .collect(),
-            policies: site.policies.iter().map(|p| (p.name, p)).collect(),
-            providers: site.providers.iter().map(|p| (p.name, p)).collect(),
-            networks: HashMap::new(),
-        };
-        for h in site.hosts {
-            let mut table =
-                RouteTable::new(h.routes).with_context(|| format!("routes for {}", h.name))?;
-            for r in h.routes {
-                if r.policy != "public" {
-                    let policy = routing
-                        .policies
-                        .get(r.policy)
-                        .context("unknown route policy")?;
-                    if let AuthBackend::Oidc(name) = policy.backend {
-                        table.login_provider = Some(
-                            *routing
-                                .providers
-                                .get(name)
-                                .context("unknown OIDC provider")?,
-                        );
-                    }
-                }
-                validate_headers(r)
-                    .with_context(|| format!("headers for {} {}", h.name, r.path))?;
-                for network in r.networks {
-                    routing.networks.insert(
-                        *network,
-                        network.parse().with_context(|| {
-                            format!("invalid client network {network} on {} {}", h.name, r.path)
-                        })?,
-                    );
-                }
-            }
-            table.callbacks = site
-                .providers
-                .iter()
-                .filter(|p| p.callback_origin == h.origin)
-                .map(|p| (p.callback_path, p))
-                .collect();
-            routing.hosts.insert(h.name, table);
-        }
-        Ok(routing)
+        let networks = site
+            .networks
+            .iter()
+            .map(|s| {
+                s.parse()
+                    .with_context(|| format!("invalid client network {s}"))
+            })
+            .collect::<Result<_>>()?;
+        let hosts = site
+            .hosts
+            .iter()
+            .map(|host| {
+                RouteTable::new(site, host).with_context(|| format!("routes for {}", host.name))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { hosts, networks })
     }
 
     pub fn allowed(&self, r: &Route, ip: Option<IpAddr>) -> bool {
         r.networks.is_empty()
-            || ip.is_some_and(|a| r.networks.iter().any(|n| self.networks[n].contains(&a)))
+            || ip.is_some_and(|a| r.networks.iter().any(|n| self.networks[n.0].contains(&a)))
     }
 }
 
@@ -145,54 +124,51 @@ fn validate_headers(r: &Route) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
 pub struct RouteTable {
     pub login_provider: Option<&'static Provider>,
-    pub callbacks: HashMap<Text, &'static Provider>,
-    exact: HashMap<Text, &'static Route>,
-    patterns: Vec<(Regex, &'static Route)>,
-    prefixes: Vec<&'static Route>,
+    routes: &'static Routes,
+    patterns: Vec<(Regex, RouteId)>,
 }
 
 impl RouteTable {
-    fn new(routes: &'static [Route]) -> Result<Self> {
-        let mut table = Self::default();
-        for r in routes {
-            match r.matcher {
-                RouteMatch::Exact => {
-                    table.exact.insert(r.path, r);
+    fn new(site: &'static Site, host: &'static Host) -> Result<Self> {
+        let mut patterns = Vec::new();
+        let mut login_provider = None;
+        for (i, route) in host.routes.all.iter().enumerate() {
+            validate_headers(route).with_context(|| format!("headers for {}", route.path))?;
+            if let Some(id) = route.policy {
+                if let AuthBackend::Oidc(provider) = site.policies[id.0].backend {
+                    login_provider = Some(&site.providers[provider.0]);
                 }
-                RouteMatch::Regex => table.patterns.push((Regex::new(r.path)?, r)),
-                RouteMatch::Prefix => table.prefixes.push(r),
+            }
+            if route.matcher == RouteMatch::Regex {
+                patterns.push((Regex::new(route.path)?, RouteId(i.try_into()?)));
             }
         }
-        table.prefixes.sort_by_key(|r| Reverse(r.path.len()));
-        Ok(table)
+        Ok(Self {
+            login_provider,
+            routes: &host.routes,
+            patterns,
+        })
     }
 
-    pub fn select<'p>(&self, path: &'p str) -> Option<(&'static Route, Option<Captures<'p>>)> {
-        let allowed = |r: &Route| !r.exclude.iter().any(|s| path.starts_with(s));
-        if let Some(&r) = self.exact.get(path) {
-            if allowed(r) {
-                return Some((r, None));
-            }
-        }
-        for (pattern, r) in &self.patterns {
-            if allowed(r) {
+    pub fn select<'p>(&self, path: &'p str) -> Option<(RouteId, Option<Captures<'p>>)> {
+        // One walk returns an exact winner or the best prefix fallback.
+        // Ordered regexes can override a prefix, but never an exact match.
+        let fallback = match self.routes.lookup(path) {
+            Hit::Exact(id) => return Some((id, None)),
+            Hit::Prefix(id) => Some((id, None)),
+            Hit::Miss => None,
+        };
+        for (pattern, id) in &self.patterns {
+            let r = self.routes.route(*id);
+            if !r.excluded(path) {
                 if let Some(caps) = pattern.captures(path) {
-                    return Some((r, Some(caps)));
+                    return Some((*id, Some(caps)));
                 }
             }
         }
-        self.prefixes
-            .iter()
-            .copied()
-            .find(|r| {
-                path.strip_prefix(r.path).is_some_and(|rest| {
-                    rest.is_empty() || r.path.ends_with('/') || rest.starts_with('/')
-                }) && allowed(r)
-            })
-            .map(|r| (r, None))
+        fallback
     }
 }
 

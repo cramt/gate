@@ -1,4 +1,5 @@
 mod auth;
+mod index;
 mod model;
 mod plain;
 mod proxy;
@@ -32,9 +33,9 @@ fn main() -> Result<()> {
             }
             for h in SITE.hosts {
                 println!("host {} {}", h.name, h.origin);
-                for r in h.routes {
+                for r in h.routes.all {
                     let action = match &r.action {
-                        Action::Proxy { pool, .. } => format!("proxy {pool}"),
+                        Action::Proxy { pool, .. } => format!("proxy {}", SITE.pools[pool.0].name),
                         Action::Redirect { status, target } => {
                             format!("redirect {status} {target}")
                         }
@@ -46,7 +47,8 @@ fn main() -> Result<()> {
                         RouteMatch::Exact => "exact",
                         RouteMatch::Prefix => "prefix",
                     };
-                    println!("  {matcher} {} -> {action} [{}]", r.path, r.policy);
+                    let policy = r.policy.map_or("public", |id| SITE.policies[id.0].name);
+                    println!("  {matcher} {} -> {action} [{policy}]", r.path);
                 }
             }
             return Ok(());

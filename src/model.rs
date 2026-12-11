@@ -1,8 +1,23 @@
 use std::time::Duration;
 pub type Text = &'static str;
+
+// Positions in the corresponding Site slices. Names remain available for
+// diagnostics, but the proxy never has to resolve a configuration reference.
+#[derive(Debug, Clone, Copy)]
+pub struct HostId(pub usize);
+#[derive(Debug, Clone, Copy)]
+pub struct PoolId(pub usize);
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderId(pub usize);
+#[derive(Debug, Clone, Copy)]
+pub struct PolicyId(pub usize);
+#[derive(Debug, Clone, Copy)]
+pub struct NetworkId(pub usize);
+
 #[derive(Debug)]
 pub struct Listener {
     pub name: Text,
+    pub names: &'static [(Text, HostId)],
     pub binds: &'static [Text],
     pub https: bool,
     pub http3: bool,
@@ -19,13 +34,13 @@ pub struct Certificate {
 pub struct Host {
     pub name: Text,
     pub origin: Text,
-    pub listeners: &'static [Text],
     pub aliases: &'static [Text],
     pub certificate: Option<Certificate>,
     pub redirect_http: bool,
     pub redirect_unsafe: bool,
     pub redirect_status: u16,
-    pub routes: &'static [Route],
+    pub routes: crate::index::Routes,
+    pub callbacks: &'static [(Text, ProviderId)],
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteMatch {
@@ -44,7 +59,7 @@ pub struct FileAction {
 #[derive(Debug)]
 pub enum Action {
     Proxy {
-        pool: Text,
+        pool: PoolId,
         strip: bool,
         rewrite: Text,
     },
@@ -65,7 +80,7 @@ pub struct Route {
     pub pass_authorization: bool,
     pub drop_headers: &'static [Text],
     pub origin_up: Text,
-    pub networks: &'static [Text],
+    pub networks: &'static [NetworkId],
     pub exclude: &'static [Text],
     pub req_headers: &'static [(Text, Text)],
     pub res_headers: &'static [(Text, Text)],
@@ -75,9 +90,25 @@ pub struct Route {
     pub strict_cookies: bool,
     pub path: Text,
     pub websocket: bool,
-    pub policy: Text,
+    pub policy: Option<PolicyId>,
     pub api: bool,
 }
+impl Route {
+    pub fn excluded(&self, path: &str) -> bool {
+        self.exclude.iter().any(|s| path.starts_with(s))
+    }
+}
+
+impl Host {
+    pub fn callback(&self, path: &str) -> Option<ProviderId> {
+        let i = self
+            .callbacks
+            .binary_search_by_key(&path, |&(key, _)| key)
+            .ok()?;
+        Some(self.callbacks[i].1)
+    }
+}
+
 #[derive(Debug)]
 pub enum Endpoint {
     Tcp(Text, u16),
@@ -108,7 +139,7 @@ pub struct Provider {
 }
 #[derive(Debug, Clone, Copy)]
 pub enum AuthBackend {
-    Oidc(Text),
+    Oidc(ProviderId),
     Forward {
         check: Text,
         socket: Text,
@@ -132,6 +163,7 @@ pub struct Site {
     pub pools: &'static [Pool],
     pub providers: &'static [Provider],
     pub policies: &'static [Policy],
+    pub networks: &'static [Text],
 }
 impl Pool {
     pub fn timeout(&self, ws: bool) -> Duration {

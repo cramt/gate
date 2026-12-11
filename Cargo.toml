@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
 
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
 [dependencies]
 async-trait = "0.1"
 pingora = { version = "=0.9.1", features = ["proxy", "rustls"] }

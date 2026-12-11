@@ -6,7 +6,7 @@ A NixOS configuration chooses the listeners, applications and access policies of
 
 1. Import `gate.nixosModules.gate` and enable `services.gate`. Each virtual host declares its canonical public origin, listener names, default access policy and routes.
 2. Evaluation resolves route, pool, policy and certificate references, and checks listener conflicts. The renderer produces a Rust module of static, typed tables. The generated source is available as `config.system.build.gateSource`.
-3. Crane builds the locked Rust dependency graph separately, then compiles the site tables and proxy implementation. The resulting `config.system.build.gate` derivation includes paths to referenced Nix store assets. The executable's `describe` command prints a SHA-256 digest of its source configuration and a routing inventory.
+3. Crane builds the locked Rust dependency graph separately, then compiles the site tables and proxy implementation. Both stages use Cargo's release profile with optimization level 3, ThinLTO and one codegen unit per crate. The resulting `config.system.build.gate` derivation includes paths to referenced Nix store assets. The executable's `describe` command prints a SHA-256 digest of its source configuration and a routing inventory.
 4. The generation's systemd unit runs that executable as the dedicated Gate user. It uses low-port capabilities only when the listener set needs them. Readiness covers bound ports. Certificate availability is tracked separately so DNS issuance can complete after boot.
 5. A site or policy change produces another binary. System-generation rollback restores the previous executable. The ACME directory and redb state follow their own lifetimes.
 
@@ -17,15 +17,24 @@ A NixOS configuration chooses the listeners, applications and access policies of
 | Merge declarations and validate references | [NixOS module](nix/module.nix) | Each route selects one action. A host can use several policies for one native provider or use forward authentication. Aliases must be unique on each listener. |
 | Render configuration as data | [Site renderer](nix/render.nix) and [Rust syntax helpers](nix/rust.nix) | Attribute sets render in key order. Lists retain declaration order. Configuration strings pass through one Rust literal encoder that preserves Nix store references. |
 | Define the compiled representation | [Rust model](src/model.rs) | Enum variants carry the data for a match, an action, or an authentication backend. The compiler checks the handlers and the CLI inventory against these variants. |
-| Prepare request lookup | [Routing](src/routing.rs) | Each listener has its own hostname and alias index. Each host has a route table, an optional native login provider, and its shared callback paths. |
+| Index literal paths | [Path index](src/index.rs) | Rust builds one compressed radix tree per virtual host during constant evaluation. Its nodes refer to the original path bytes and host-local route IDs. |
+| Prepare runtime values | [Routing](src/routing.rs) | Gate parses networks and origins, prepares HTTP/3 advertisements and compiles ordered regexes once before serving requests. |
 
-The configured package constructs these indexes during its Cargo tests. Invalid origins, regexes, client networks, header declarations and forward-auth URLs can fail the build with deployment credentials still offline. At service start Gate prepares the indexes once for its workers. The daemon also opens the credentials, certificate files and redb state that belong to the deployment. The renderer check compiles a synthetic site and reads its Rust values back, including Unicode, literal backslashes, capture substitutions and a referenced store file.
+Nix emits each named table in key order and resolves references to typed IDs in that table. Each listener maps canonical hostnames and aliases to host IDs. Shared callback paths map to provider IDs within their host. IDs can change between builds, so Gate keeps them out of persistent session records.
+
+Each host's literal paths appear in byte order, followed by regexes in declaration order. The Rust compiler checks this invariant and builds the literal index from those same route declarations. No serialized copy or runtime tree builder is needed. The configured package runs Cargo tests against the generated site, so invalid origins, regexes, client networks, header declarations and forward-auth URLs can fail the build with deployment credentials still offline.
+
+At startup, workers share the compiled tables and the runtime values prepared from them. The daemon also opens the credentials, certificate files and redb state that belong to the deployment. The renderer check compiles a synthetic site and reads its Rust values back, including Unicode, literal backslashes, capture substitutions and a referenced store file.
 
 ## Request handling
 
 TCP accepts HTTP/1.1 and negotiates HTTP/2 over TLS. An optional UDP endpoint accepts HTTP/3. QUIC verifies request authority against SNI and passes the request with its observed client address over a private listener-specific Unix socket. Both transports use Pingora's routing and authorization hooks.
 
-TCP certificate selection, request authority and plaintext redirects use the receiving listener's hostname index. A TLS handshake records the name the client used, its canonical public port and the listener's HTTP/3 advertisement. An alias can therefore belong to different hosts on disjoint listeners. Gate checks the request authority and port, then normalizes the path before matching. Exact matches use a hash lookup. Regexes run in declaration order and segment prefixes run longest first. An excluded match falls through to the next eligible route. A route has one action. It can proxy to a named pool, serve a confined file, redirect, or send a local status. Routes inherit host access policy and can explicitly override it. Unknown hosts and unmatched paths are rejected. Headers from clients cannot supply a verified user identity or client IP.
+TCP certificate selection, request authority and plaintext redirects use the receiving listener's hostname index. A TLS handshake records the name the client used, its canonical public port and the listener's HTTP/3 advertisement. An alias can therefore belong to different hosts on disjoint listeners. Gate checks the request authority and port, then normalizes the path before matching. Shared OIDC callbacks and reserved Gate endpoints are handled before application routing.
+
+One tree walk returns an eligible exact match, a provisional prefix, or a miss. An exact match wins immediately. Otherwise Gate tries the regexes in order and uses the saved prefix only if no regex matches. As the walk descends, it remembers the longest eligible segment prefix. For example, `/docs` matches `/docs/pages` but skips `/docs-extra`. A more specific `/docs/pages/` can exclude `/docs/pages/raw` and leave `/docs` as the fallback. Exclusions use the full normalized path.
+
+A route has one action. It can proxy to a named pool, serve a confined file, redirect, or send a local status. Routes inherit host access policy and can explicitly override it. Unknown hosts and unmatched paths are rejected. Headers from clients cannot supply a verified user identity or client IP.
 
 TCP and QUIC use rustls with the same SNI certificate resolver and the default server session resumption settings. Reload checks the chain against its trust roots, verifies every configured DNS name, and checks that the private key matches. Full handshakes check the current chain's validity interval and present that chain. A resumed connection can continue without receiving a new certificate. To verify a renewal, use a fresh client with no cached TLS session.
 
@@ -49,9 +58,9 @@ OIDC client secrets and signed-link keys enter via systemd credentials. Certific
 
 ## Performance boundaries
 
-Host, exact-route, policy, callback and upstream-name lookup use indexes prepared at startup. Regex and prefix fallback cost grows with the number of eligible entries examined on the selected host. Static-file reads, upstream requests and OIDC checks have separate I/O costs.
+Gate uses binary search for hostnames on a listener and shared callback paths on a host. Pools, access policies, providers and parsed networks are addressed by ID. Literal lookup follows one path through contiguous arrays of nodes, with no per-request allocation. At a branch, consecutive next bytes allow direct indexing. Other branches use binary search among the children. Each edge consumes at least one byte. Exclusion checks and ordered regexes have separate costs, as do file reads, upstream requests and OIDC checks.
 
-A loopback comparison against revision `61621d6` measured serial HTTP/1.1 requests to local status routes. Half hit a rotating exact route on the last host and half fell through to its 404 prefix. The client and single-worker server ran on separate cores with access logging disabled. Each value is the median of three runs of 6,800 requests after warm-up.
+The following historical results cover the earlier move from linear scans to startup-built indexes, before compile-time radix trees. A loopback comparison against revision `61621d6` measured serial HTTP/1.1 requests to local status routes. Half hit a rotating exact route on the last host and half fell through to its 404 prefix. The client and single-worker server ran on separate cores with access logging disabled. Each value is the median of three runs of 6,800 requests after warm-up.
 
 | Hosts | Exact routes on the active host | Gate CPU per request, previous → indexed | Client p95, previous → indexed |
 | ---: | ---: | ---: | ---: |

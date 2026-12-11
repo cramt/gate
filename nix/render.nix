@@ -13,10 +13,55 @@ let
   optionalString = value: quote (if value == null then "" else value);
   table = render: attrs: array (lib.mapAttrsToList render attrs);
   headers = attrs: array (lib.mapAttrsToList (name: value: "(${quote name}, ${quote value})") attrs);
+
+  # mapAttrsToList emits tables in attrNames order. Assign references in the
+  # same order and keep user-supplied names out of Rust identifiers.
+  ids =
+    type: attrs:
+    builtins.listToAttrs (
+      lib.imap0 (i: name: lib.nameValuePair name "${type}(${toString i})") (builtins.attrNames attrs)
+    );
+  hostIds = ids "HostId" cfg.virtualHosts;
+  poolIds = ids "PoolId" cfg.upstreams;
+  providerIds = ids "ProviderId" cfg.oidc.providers;
+  policyIds = ids "PolicyId" cfg.accessPolicies;
+  networkIds = ids "NetworkId" (
+    builtins.groupBy lib.id (
+      lib.concatMap (
+        h: lib.concatMap (r: r.clientNetworks) (builtins.attrValues h.locations ++ h.patterns)
+      ) (builtins.attrValues cfg.virtualHosts)
+    )
+  );
+  bindings = entries: table (name: id: "(${quote name}, ${id})") (builtins.listToAttrs entries);
+  listenerNames =
+    listenerName:
+    bindings (
+      lib.concatLists (
+        lib.mapAttrsToList (
+          name: h:
+          lib.optionals (builtins.elem listenerName h.listeners) (
+            map (alias: lib.nameValuePair alias hostIds.${name}) ([ name ] ++ h.serverAliases)
+          )
+        ) cfg.virtualHosts
+      )
+    );
+  callbacks =
+    hostName:
+    bindings (
+      lib.concatLists (
+        lib.mapAttrsToList (
+          name: p:
+          lib.optional (p.sharedCallback != null && p.sharedCallback.host == hostName) (
+            lib.nameValuePair p.sharedCallback.path providerIds.${name}
+          )
+        ) cfg.oidc.providers
+      )
+    );
   listener =
     name: l:
     struct "Listener" {
       name = quote name;
+      names = listenerNames name;
       https = boolToString (l.protocol == "https");
       http3 = boolToString l.http3;
       compression = toString l.compressionLevel;
@@ -70,7 +115,7 @@ let
     r:
     if r.proxyTo != null then
       struct "Action::Proxy" {
-        pool = quote r.proxyTo;
+        pool = poolIds.${r.proxyTo};
         strip = boolToString r.stripPrefix;
         rewrite = optionalString r.rewritePath;
       }
@@ -96,7 +141,11 @@ let
       path = quote path;
       action = action r;
       websocket = boolToString r.websocket;
-      policy = quote (if r.access == null then host.access else r.access);
+      policy =
+        let
+          p = if r.access == null then host.access else r.access;
+        in
+        if p == "public" then "None" else "Some(${policyIds.${p}})";
       signed = optionalString r.signedLink;
       nginx_key = boolToString (
         r.signedLink != null && cfg.signedLinks.${r.signedLink}.format == "nginx-set"
@@ -104,7 +153,7 @@ let
       pass_authorization = boolToString r.passAuthorization;
       drop_headers = strings r.dropRequestHeaders;
       origin_up = optionalString r.upstreamOrigin;
-      networks = strings r.clientNetworks;
+      networks = array (map (n: networkIds.${n}) r.clientNetworks);
       exclude = strings r.excludePrefix;
       req_headers = headers r.requestHeaders;
       res_headers = headers r.responseHeaders;
@@ -116,21 +165,24 @@ let
     };
   host =
     name: h:
-    struct "Host" {
-      name = quote name;
-      origin = quote h.publicOrigin;
-      listeners = strings h.listeners;
-      aliases = strings h.serverAliases;
-      redirect_http = boolToString h.forceSSL;
-      redirect_unsafe = boolToString h.redirectUnsafeMethods;
-      redirect_status = toString h.httpRedirectStatus;
-      certificate = certificate h.tls;
+    let
       routes = array (
         lib.mapAttrsToList (
           p: r: route h p (if r.match == "exact" then "RouteMatch::Exact" else "RouteMatch::Prefix") r
         ) h.locations
         ++ map (r: route h r.regex "RouteMatch::Regex" r) h.patterns
       );
+    in
+    struct "Host" {
+      name = quote name;
+      origin = quote h.publicOrigin;
+      callbacks = callbacks name;
+      aliases = strings h.serverAliases;
+      redirect_http = boolToString h.forceSSL;
+      redirect_unsafe = boolToString h.redirectUnsafeMethods;
+      redirect_status = toString h.httpRedirectStatus;
+      certificate = certificate h.tls;
+      routes = "crate::index::routes!(${routes})";
     };
   provider =
     name: p:
@@ -153,7 +205,7 @@ let
       name = quote name;
       backend =
         if p.forwardAuth == null then
-          "AuthBackend::Oidc(${quote p.provider})"
+          "AuthBackend::Oidc(${providerIds.${p.provider}})"
         else
           struct "AuthBackend::Forward" {
             check = quote p.forwardAuth.checkUrl;
@@ -172,6 +224,7 @@ let
     pools = table pool cfg.upstreams;
     providers = table provider cfg.oidc.providers;
     policies = table policy cfg.accessPolicies;
+    networks = strings (builtins.attrNames networkIds);
   };
 in
 pkgs.writeText "gate-site.rs" ''
